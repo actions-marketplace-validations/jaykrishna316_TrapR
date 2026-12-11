@@ -1,0 +1,71 @@
+{
+  "manifest_version": "0.3",
+  "name": "trapr",
+  "display_name": "TrapR",
+  "version": "0.7.0",
+  "description": "Find out whether code was copied from your projects: signed markers, canaries and fingerprints, checked on your machine.",
+  "long_description": "TrapR plants traceable fingerprints in your repositories (HMAC markers, behavioral canaries and structural fingerprints) and keeps the secret key in a private vault on your machine. This extension lets Claude check suspect code against your projects.\n\n**Tools (all read-only):**\n- **trapr_list_vaults**: the projects you configured (never the keys)\n- **trapr_verify**: check a file, folder, git URL or GitHub file URL; graded definitive, strong or moderate\n- **trapr_similarity**: cross-language comparison, a lead for review\n- **trapr_hunt**: a quick search of GitHub code, forks, PyPI and npm\n\nYour vault files never leave your computer, and results never include the key. Create vaults with `trapr protect` (see the README). Requires Python 3.10 or newer.",
+  "author": {
+    "name": "Jayakrishna Ichapurapu",
+    "url": "https://github.com/jaykrishna316"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jaykrishna316/TrapR"
+  },
+  "homepage": "https://github.com/jaykrishna316/TrapR",
+  "documentation": "https://github.com/jaykrishna316/TrapR#use-it-from-your-ai-agent-mcp",
+  "support": "https://github.com/jaykrishna316/TrapR/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "python",
+    "entry_point": "server/trapr.py",
+    "mcp_config": {
+      "command": "python3",
+      "args": ["${__dirname}/server/trapr.py", "mcp", "${user_config.vaults}"],
+      "env": {
+        "GITHUB_TOKEN": "${user_config.github_token}"
+      },
+      "platform_overrides": {
+        "win32": {
+          "command": "python"
+        }
+      }
+    }
+  },
+  "tools": [
+    {"name": "trapr_list_vaults", "description": "List the projects this server can check (never the keys)"},
+    {"name": "trapr_verify", "description": "Check a suspect file, folder, git URL or GitHub file URL against a protected project"},
+    {"name": "trapr_similarity", "description": "Cross-language comparison with a project's source; a lead for review, not proof"},
+    {"name": "trapr_hunt", "description": "Quick hunt for copies on GitHub code search, forks, PyPI and npm"}
+  ],
+  "keywords": ["code provenance", "plagiarism", "copyright", "fingerprinting", "canary", "watermark", "license compliance", "security"],
+  "license": "MIT",
+  "privacy_policies": [
+    "https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement",
+    "https://policies.python.org/pypi.org/Privacy-Notice/",
+    "https://docs.npmjs.com/policies/privacy"
+  ],
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {
+      "python": ">=3.10"
+    }
+  },
+  "user_config": {
+    "vaults": {
+      "type": "file",
+      "title": "TrapR vault files",
+      "description": "The .trapr-vault.md files made by `trapr protect`. They stay on your computer; the key inside never leaves it.",
+      "multiple": true,
+      "required": true
+    },
+    "github_token": {
+      "type": "string",
+      "title": "GitHub token (optional)",
+      "description": "Lets trapr_hunt search GitHub code and forks. A fine-grained token with read-only access to public repositories is enough.",
+      "sensitive": true,
+      "required": false
+    }
+  }
+}

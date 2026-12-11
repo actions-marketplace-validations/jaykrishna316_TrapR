@@ -1,5 +1,8 @@
-# Push a tag like v0.5.0 to publish a GitHub release with trapr.py, its SHA-256 and the built package
-# (for the curl install path and the GitHub Action). Not published to PyPI.
+# Push a tag like v0.7.0 to publish:
+#  1. a GitHub release with trapr.py, the MCP bundle (trapr-mcp.mcpb), their SHA-256 and the built package
+#     (the curl install path, the GitHub Action and one-click install in Claude Desktop). Not published to PyPI.
+#  2. the MCP server to the official MCP Registry as io.github.jaykrishna316/trapr, signed in with this
+#     repository's GitHub identity (OIDC), so only this repository can publish under that name. No secrets needed.
 name: release
 on:
   push:
@@ -21,16 +24,53 @@ jobs:
           v=$(python trapr.py --version)
           [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "::error::trapr.py says $v but tag is ${GITHUB_REF_NAME}"; exit 1; }
       - name: Test
-        run: python tests/test_trapr.py && python tests/test_similarity.py && python tests/test_constants.py
+        run: python tests/test_trapr.py && python tests/test_similarity.py && python tests/test_constants.py && python tests/test_units.py && python tests/test_mcp.py && python tests/benchmark.py --check
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
       - name: Build
         run: |
           pip install build
           python -m build
+          python mcp/build_bundle.py mcp-dist
+          mkdir -p mcp-dist/check && (cd mcp-dist/check && unzip -q ../trapr-mcp.mcpb && npx -y @anthropic-ai/mcpb validate manifest.json)
           sha256sum trapr.py > SHA256SUMS
+          (cd mcp-dist && sha256sum trapr-mcp.mcpb) >> SHA256SUMS
           cat SHA256SUMS
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" trapr.py SHA256SUMS dist/* \
+          gh release create "$GITHUB_REF_NAME" trapr.py mcp-dist/trapr-mcp.mcpb SHA256SUMS dist/* \
             --title "$GITHUB_REF_NAME" --notes-file <(sed -n "/^## ${GITHUB_REF_NAME#v}/,/^## /p" CHANGELOG.md | sed '$d')
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mcp-server-json
+          path: mcp-dist/server.json
+
+  mcp-registry:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # the registry verifies io.github.jaykrishna316/* with this repository's GitHub identity
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: mcp-server-json
+      - name: Check the released bundle matches server.json
+        run: |
+          url=$(jq -r '.packages[0].identifier' server.json)
+          want=$(jq -r '.packages[0].fileSha256' server.json)
+          curl -fsSL "$url" -o trapr-mcp.mcpb
+          got=$(sha256sum trapr-mcp.mcpb | cut -d' ' -f1)
+          [ "$got" = "$want" ] || { echo "::error::bundle sha256 $got does not match server.json $want"; exit 1; }
+          jq -r '.name, .version' server.json
+      - name: Install mcp-publisher
+        run: curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.16/mcp-publisher_linux_amd64.tar.gz | tar xz mcp-publisher
+      - name: Validate
+        run: ./mcp-publisher validate server.json
+      - name: Publish to the MCP Registry
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json

@@ -1,0 +1,8 @@
+{
+  "stripped": {"recall": 1.0},
+  "renamed": {"recall": 1.0},
+  "reordered": {"recall": 1.0},
+  "partial": {"recall": 0.55},
+  "single": {"recall": 0.85},
+  "UNRELATED (false positives)": {"moderate+": 0}
+}

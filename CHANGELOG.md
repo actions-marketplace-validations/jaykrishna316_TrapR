@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.7.0 (2026-11-25)
+
+- **MCP server:** `trapr mcp` serves TrapR to AI agents (Claude Code, Claude Desktop, Cursor and others) over the
+  Model Context Protocol, using only the standard library. Four read-only tools: `trapr_list_vaults`,
+  `trapr_verify`, `trapr_similarity` and a bounded `trapr_hunt`.
+- Supports the current protocol (2026-07-28: per-request `_meta`, `server/discover`) and older clients that start
+  with `initialize` (2024-11-05 to 2025-11-25). Tested with the official MCP Inspector.
+- **Safety:** agents can use only the vaults you configure, by project name; results never contain the vault key;
+  nothing is written to disk; suspect code runs only in the sanitized harness; third-party paths and names are
+  labelled as untrusted data. Everything else TrapR prints, including `git clone`, goes to stderr so it can't
+  corrupt the protocol stream.
+- **One-click install in Claude Desktop:** every release now attaches `trapr-mcp.mcpb`, a 100 KB bundle (TrapR plus
+  a manifest, no dependencies). Claude Desktop asks for your vault files and an optional GitHub token, and stores the
+  token securely. Built deterministically by `mcp/build_bundle.py` and checked with the official `mcpb validate`.
+- **Listed in the official MCP Registry** as `io.github.jaykrishna316/trapr`. The release workflow publishes it with
+  the repository's own GitHub identity, so no one else can publish under that name, and it checks the released
+  bundle against the SHA-256 in `server.json` before publishing.
+- `glama.json` names the maintainer for the Glama directory.
+- New test suite: `tests/test_mcp.py` (23 checks, both protocol eras, same-named projects, the bundle's token
+  placeholder), run in CI.
+
+## 0.6.0 (2026-11-24)
+
+- **Function matching, a sixth layer of evidence.** `verify` and `hunt` now fingerprint every function and method
+  (Python via the AST, brace languages by matching braces) and catch **partial copies**: a few functions pasted into
+  someone else's file, renamed and reformatted. One function is Moderate; two or more with enough matching code is
+  Strong. Layout (brackets, commas, colons) is ignored, so reformatting doesn't hide a copy.
+- **No look-alike boilerplate.** Functions that are mostly data (MCP tool schemas, config tables) are skipped, and
+  fingerprints shared by four or more of your own functions count as boilerplate. Canary helpers are excluded, so two
+  TrapR-protected projects never match each other through their canaries. Each of these was a false positive found
+  while building this release, before it shipped.
+- **Moderate evidence from two layers now counts as Strong**, so it reaches the weekly alert.
+- **Accuracy benchmark** (`tests/benchmark.py`), run offline in CI with a floor. Partial copies caught: 29% → 71%;
+  single pasted functions: 50% → 100%; unrelated modules flagged: 0 of 58, unchanged. On real code, 4,700+ files from
+  23 unrelated projects in Python, JavaScript and Java gave no false positives (five held out until the settings were
+  final).
+- **Search rotation.** Marker and canary queries run on every hunt; string and identifier leads rotate week by week,
+  so all of them get searched over a few weeks. Vaults now keep up to 30 of each (was 10 and 12).
+- **The weekly report shows Moderate leads** in its table, next to Definitive and Strong.
+- The agent playbook's grading table now matches the tool (function matching, the 9-digit rule for a lone constant).
+- Existing vaults gain function data on the next `trapr refresh`, or automatically on the private sync's next run
+  (`mark --update-existing` now fills it in). Old vaults keep working unchanged until then.
+- Vaults grow by about a quarter (Neo: 734 KB → 911 KB). New regression test: `tests/test_units.py`.
+
 ## 0.5.3 (2026-11-21)
 
 - **Fewer false positives from canary constants.** The first live hunt across four projects flagged 31 unrelated

@@ -27,6 +27,9 @@ jobs:
           python tests/test_trapr.py
           python tests/test_similarity.py
           python tests/test_constants.py
+          python tests/test_units.py
+          python tests/test_mcp.py
+          python tests/benchmark.py --check
       - name: Package installs and runs
         run: |
           pip install .
