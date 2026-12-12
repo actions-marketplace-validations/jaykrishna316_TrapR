@@ -19,10 +19,16 @@ inputs:
     description: "Maximum search queries per vault (code search allows about 10 per minute)."
     default: "40"
   open-issue:
-    description: "Open an issue in this (private) repo when definitive or strong evidence is found."
+    description: "Open one issue in this (private) repo for each new suspect repository (strong or definitive). Label it trapr:credited, trapr:allowed or trapr:dismissed, or close it, and it won't be raised again unless the evidence grows."
+    default: "true"
+  ledger:
+    description: "Findings ledger in this repo: every suspect repo found, with your triage decision. Created on the first run."
+    default: "trapr-findings.json"
+  commit-ledger:
+    description: "Commit the updated ledger back to this repo after each run (needs contents: write)."
     default: "true"
   report-issue:
-    description: "Title of one issue that gets a comment after every run, all clear or not, with a row per project. GitHub emails each comment to people watching the repo. Set to empty to turn off."
+    description: "Title of one issue that gets a comment after every run, with a row per project and only the suspect repositories that are new. GitHub emails each comment to people watching the repo. Set to empty to turn off."
     default: "TrapR weekly hunt"
   python-version:
     description: "Python version to use."
@@ -35,6 +41,9 @@ outputs:
   strong:
     description: "Total strong findings across all vaults."
     value: ${{ steps.hunt.outputs.strong }}
+  new:
+    description: "Suspect repositories found for the first time (or with stronger evidence than when triaged)."
+    value: ${{ steps.hunt.outputs.new }}
 
 runs:
   using: "composite"
@@ -57,6 +66,19 @@ runs:
       shell: bash
       run: pip install --quiet "tree-sitter>=0.23" "tree-sitter-language-pack>=0.6" || true
 
+    - name: Take triage decisions from issues
+      if: ${{ inputs.ledger != '' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        LEDGER: ${{ inputs.ledger }}
+        TOOL: ${{ github.action_path }}/trapr.py
+      run: |
+        gh issue list --state all --limit 1000 --search "in:title \"TrapR suspect:\"" --json title,labels,state > trapr-issues.json || echo "[]" > trapr-issues.json
+        python3 "$TOOL" triage --ledger "$LEDGER" --from-issues trapr-issues.json
+        rm -f trapr-issues.json
+
     - name: Hunt
       id: hunt
       shell: bash
@@ -65,85 +87,86 @@ runs:
         VAULTS: ${{ inputs.vaults }}
         MAX_QUERIES: ${{ inputs.max-queries }}
         SOURCES: ${{ inputs.sources }}
+        LEDGER: ${{ inputs.ledger }}
         TOOL: ${{ github.action_path }}/trapr.py
       run: |
         shopt -s nullglob
         mkdir -p trapr-reports
         files=( $VAULTS )
         if [ ${#files[@]} -eq 0 ]; then echo "::error::No vaults match '$VAULTS'"; exit 1; fi
-        d=0; s=0
-        : > trapr-reports/summary.tsv
         for v in "${files[@]}"; do
           name=$(basename "$v" .trapr-vault.md)
           echo "::group::Hunting with $name"
-          python3 "$TOOL" hunt --vault "$v" --sources "$SOURCES" --max-queries "$MAX_QUERIES" --report "trapr-reports/$name.md" || true
+          ledger_args=(); [ -n "$LEDGER" ] && ledger_args=(--ledger "$LEDGER")
+          python3 "$TOOL" hunt --vault "$v" --sources "$SOURCES" --max-queries "$MAX_QUERIES" \
+            --report "trapr-reports/$name.md" --summary "trapr-reports/$name.json" "${ledger_args[@]}" || true
           echo "::endgroup::"
-          if [ -f "trapr-reports/$name.md" ]; then
-            line=$(grep -m1 '^- Findings:' "trapr-reports/$name.md" || true)
-            vd=$(echo "$line" | sed -nE 's/.*: ([0-9]+) definitive.*/\1/p' | grep . || echo 0)
-            vs=$(echo "$line" | sed -nE 's/.* ([0-9]+) strong.*/\1/p' | grep . || echo 0)
-            vm=$(echo "$line" | sed -nE 's/.* ([0-9]+) moderate.*/\1/p' | grep . || echo 0)
-            d=$(( d + vd )); s=$(( s + vs ))
-            printf '%s\t%s\t%s\t%s\tok\n' "$name" "$vd" "$vs" "$vm" >> trapr-reports/summary.tsv
-          else
-            printf '%s\t-\t-\t-\tno report\n' "$name" >> trapr-reports/summary.tsv
-          fi
         done
-        echo "definitive=$d" >> "$GITHUB_OUTPUT"
-        echo "strong=$s" >> "$GITHUB_OUTPUT"
+        # totals and one issue body per new suspect repo, read from the JSON summaries (not the report text)
+        sums=( trapr-reports/*.json )
+        mkdir -p trapr-reports/issues
+        if [ ${#sums[@]} -gt 0 ]; then
+          python3 "$TOOL" alerts "${sums[@]}" --out trapr-reports/issues > trapr-reports/totals.txt
+        else
+          printf 'definitive=0\nstrong=0\nmoderate=0\nnew=0\n' > trapr-reports/totals.txt
+          echo "| Project | Definitive | Strong | Moderate | New suspect repos |" > trapr-reports/issues/table.md
+          echo "|---|---|---|---|---|" >> trapr-reports/issues/table.md
+        fi
+        cat trapr-reports/totals.txt >> "$GITHUB_OUTPUT"
+        for f in "${files[@]}"; do
+          name=$(basename "$f" .trapr-vault.md)
+          [ -f "trapr-reports/$name.json" ] || echo "| $name | - | - | - | no report |" >> trapr-reports/issues/table.md
+        done
         {
           echo "## trapr hunt"
-          echo "- Definitive: **$d** · Strong: **$s**"
           echo
-          echo "| Project | Definitive | Strong | Moderate (leads) | Status |"
-          echo "|---|---|---|---|---|"
-          awk -F'\t' '{printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5}' trapr-reports/summary.tsv
+          cat trapr-reports/issues/table.md
           echo
           for r in trapr-reports/*.md; do echo "### $(basename "$r" .md)"; sed -n '1,40p' "$r"; done
         } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Commit the ledger
+      if: ${{ always() && inputs.ledger != '' && inputs.commit-ledger == 'true' }}
+      shell: bash
+      env:
+        LEDGER: ${{ inputs.ledger }}
+      run: |
+        [ -f "$LEDGER" ] || exit 0
+        git config user.name "trapr[bot]"
+        git config user.email "trapr@users.noreply.github.com"
+        git add "$LEDGER"
+        git diff --cached --quiet && exit 0
+        git commit -qm "TrapR: update findings ledger"
+        for i in 1 2 3; do git pull --rebase -q && git push -q && exit 0; sleep 5; done
+        echo "::warning::Couldn't push the ledger; the next run will record these repos again."
 
     - uses: actions/upload-artifact@v7
       with:
         name: trapr-reports
         path: trapr-reports/
 
-    - name: Open an issue
-      if: ${{ inputs.open-issue == 'true' && (steps.hunt.outputs.definitive != '0' || steps.hunt.outputs.strong != '0') }}
+    - name: Open one issue per new suspect repository
+      if: ${{ inputs.open-issue == 'true' && steps.hunt.outputs.new != '0' }}
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
-        D: ${{ steps.hunt.outputs.definitive }}
-        S: ${{ steps.hunt.outputs.strong }}
-        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
-        # GitHub caps an issue body at 65,536 characters: lead with the table, keep each project's
-        # report short, and point to the run's artifact for the full reports.
-        {
-          echo "**$D definitive, $S strong** finding(s)."
-          echo
-          echo "| Project | Definitive | Strong | Moderate (leads) | Status |"
-          echo "|---|---|---|---|---|"
-          awk -F'\t' '{printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5}' trapr-reports/summary.tsv
-          echo
-          echo "Full reports: download the **trapr-reports** artifact from $RUN_URL"
-          echo
-          for r in trapr-reports/*.md; do
-            [ -f "$r" ] || continue
-            echo "<details><summary>$(basename "$r" .md)</summary>"
-            echo
-            sed -n '1,120p' "$r"
-            echo
-            echo "</details>"
-          done
-        } > body-full.md
-        if [ "$(wc -c < body-full.md)" -gt 60000 ]; then
-          head -c 60000 body-full.md > body.md
-          printf '\n\n</details>\n\n…truncated. Full reports: the **trapr-reports** artifact at %s\n' "$RUN_URL" >> body.md
-        else
-          mv body-full.md body.md
-        fi
-        gh issue create --title "TrapR: $D definitive, $S strong finding(s) ($(date +%F))" --body-file body.md
+        shopt -s nullglob
+        gh label create "trapr:credited" --color 0E8A16 --description "They credit you" 2>/dev/null || true
+        gh label create "trapr:allowed" --color 1D76DB --description "You're fine with this use" 2>/dev/null || true
+        gh label create "trapr:dismissed" --color CCCCCC --description "Not a copy" 2>/dev/null || true
+        for t in trapr-reports/issues/*.title; do
+          title=$(cat "$t")
+          body="${t%.title}.md"
+          if gh issue list --state all --limit 1000 --search "in:title \"$title\"" --json title --jq '.[].title' | grep -qxF "$title"; then
+            n=$(gh issue list --state all --limit 1000 --search "in:title \"$title\"" --json number,title --jq ".[] | select(.title==\"$title\") | .number" | head -1)
+            gh issue reopen "$n" >/dev/null 2>&1 || true
+            gh issue comment "$n" --body-file "$body"
+          else
+            gh issue create --title "$title" --body-file "$body"
+          fi
+        done
 
     - name: Post the run report
       if: ${{ always() && inputs.report-issue != '' }}
@@ -161,26 +184,16 @@ runs:
         if [ -z "$n" ]; then
           n=$(gh issue create --title "$TITLE" --body "TrapR posts the result of every hunt here, one row per project. Watch this repository to get each one by email." | grep -oE '[0-9]+$')
         fi
+        NEW=$(sed -n 's/^new=//p' trapr-reports/totals.txt 2>/dev/null || echo 0)
         if [ "$OUTCOME" != "success" ]; then verdict="⚠️ The hunt didn't finish ($OUTCOME). Check the run."
-        elif [ "${D:-0}" = "0" ] && [ "${S:-0}" = "0" ]; then verdict="✅ All clear: no copies found."
-        else verdict="🚨 ${D:-0} definitive and ${S:-0} strong finding(s). A separate issue has the details."; fi
+        elif [ "${NEW:-0}" = "0" ]; then verdict="✅ Nothing new: no suspect repositories beyond those already in the ledger."
+        else verdict="🚨 ${NEW} new suspect repositor$( [ "$NEW" = 1 ] && echo y || echo ies ). Each has its own issue."; fi
         {
           echo "$verdict"
           echo
-          echo "| Project | Definitive | Strong | Moderate (leads) | Status |"
-          echo "|---|---|---|---|---|"
-          if [ -s trapr-reports/summary.tsv ]; then
-            awk -F'\t' '{printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5}' trapr-reports/summary.tsv
-          fi
+          [ -f trapr-reports/issues/table.md ] && cat trapr-reports/issues/table.md
           echo
-          for r in trapr-reports/*.md; do
-            [ -f "$r" ] || continue
-            echo "<details><summary>$(basename "$r" .md) report</summary>"
-            echo
-            sed -n '1,60p' "$r"
-            echo
-            echo "</details>"
-          done
+          for t in trapr-reports/issues/*.title; do [ -f "$t" ] && echo "- $(cat "$t")"; done
           echo
           echo "Run, logs and full reports: $RUN_URL"
         } | head -c 60000 > trapr-comment.md

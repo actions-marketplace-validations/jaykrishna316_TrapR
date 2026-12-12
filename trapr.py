@@ -1708,6 +1708,8 @@ def _form_note(b: dict) -> str:
 def describe(r: dict) -> list[str]:
     ev = [f"marker of `{m}`" for m in r["markers"]]
     ev += [f"marker of `{m}`, but none of its code" for m in r.get("uncorroborated_markers", [])]
+    if r.get("repo_reason"):
+        ev.append(f"raised to strong: its repo has {r['repo_reason']}")
     ev += [f"project tag with unknown suffix `{m}`" for m in r["unknown_markers"]]
     ev += [f"canary `{b['canary']}` behavior {b['matched']}/{b['total']} via `{b['function']}()`{_form_note(b)}"
            for b in r["canary_behavior"]]
@@ -1731,6 +1733,12 @@ def print_findings(findings: list[dict]):
         print(f"\n{ICON[r['grade']]} {r['grade'].upper():10} {r['suspect']}")
         for e in describe(r):
             print(f"     · {e}")
+
+
+def print_repos(verdicts: list[dict]):
+    for v in verdicts:
+        if v["files"] > 1 or v["why"] != "single-file evidence only":
+            print(f"\n{ICON[v['grade']]} REPO {v['grade'].upper():10} {v['repo']}: {v['files']} file(s), {v['why']}")
 
 
 def write_report(data: dict, findings: list[dict], source: str, out: Path, extra: list[str] = ()):
@@ -1966,9 +1974,15 @@ def cmd_verify(args):
             if str(r["suspect"]).startswith(str(tmp)):
                 rel = Path(r["suspect"]).relative_to(tmp / "repo" if (tmp / "repo").exists() else tmp)
                 r["suspect"] = t if target.is_file() else f"{t.rstrip('/')}/{rel.as_posix()}"
+        verdicts = []
+        if not target.is_file() and findings:
+            for r in findings:
+                r["repo"] = t
+            verdicts = repo_verdicts(findings)
         print_findings(findings)
+        print_repos(verdicts)
         if findings:
-            write_report(data, findings, f"verify {t}", report_path(args, data, vault, "verify"))
+            write_report(data, findings, f"verify {t}", report_path(args, data, vault, "verify"), repo_table(verdicts))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -2217,6 +2231,85 @@ def hunt_forks(data: dict, token: str, max_forks: int, min_score: float, log: li
     return findings, rows
 
 
+REPO_SPREAD = 5        # distinct originals matched at moderate+ in one repo that make the repo a strong suspect
+EXPAND_FILES = 80      # source files fetched from one suspect repo when expanding a code-search hit
+EXPAND_MAX_BYTES = 400_000
+
+
+def repo_verdicts(findings: list[dict]) -> list[dict]:
+    """Grade each suspect repo as a whole. A copier who spreads your code over many files, or keeps a canary's
+    constants in one file and your structure in others, leaves weak evidence per file and strong evidence per repo.
+    Moderate files in a strong repo are raised to strong, with the reason."""
+    by: dict[str, list[dict]] = {}
+    for r in findings:
+        if r.get("repo"):
+            by.setdefault(r["repo"], []).append(r)
+    out = []
+    for repo, rs in by.items():
+        originals = {s["original"] for r in rs for s in r["structural"]} | {m for r in rs for m in r["markers"]}
+        consts = any(r["canary_constants"] for r in rs)
+        structural = any(r["structural"] for r in rs)
+        grade, why = min((r["grade"] for r in rs), key=GRADES.index), []
+        if grade == "definitive":
+            why.append("a file in it is a definitive match")
+        if len(originals) >= REPO_SPREAD:
+            why.append(f"{len(originals)} of your files matched across its files")
+        if consts and structural and any(not r["canary_constants"] and r["structural"] for r in rs):
+            why.append("a canary's constants in one file and your structure in another")
+        if grade == "moderate" and len(why):
+            grade = "strong"
+        if grade != "definitive" and why:
+            for r in rs:
+                if r["grade"] == "moderate":
+                    r["grade"] = "strong"
+                    r["repo_reason"] = "; ".join(why)
+        out.append({"repo": repo, "grade": grade, "files": len(rs), "originals": sorted(originals),
+                    "why": "; ".join(why) or "single-file evidence only", "meta": rs[0].get("repo_meta", {})})
+    return sorted(out, key=lambda v: (GRADES.index(v["grade"]), -v["files"]))
+
+
+def repo_table(verdicts: list[dict]) -> list[str]:
+    if not verdicts:
+        return []
+    L = ["## Repositories", "", "| Repository | Grade | Files | Your files matched | Why |", "|---|---|---|---|---|"]
+    for v in verdicts:
+        name = (f"[{v['repo']}](https://github.com/{v['repo']})" if re.fullmatch(r"[\w.-]+/[\w.-]+", v["repo"])
+                else f"`{v['repo']}`")
+        L.append(f"| {name} | {ICON[v['grade']]} {v['grade']} | {v['files']} "
+                 f"| {len(v['originals'])} | {v['why']} |")
+    return L + [""]
+
+
+def expand_repo(full: str, data: dict, token: str, args, seen: set[str], log: list) -> list[dict]:
+    """Scan the rest of a suspect repo: code search returns one file per query, a copier rarely copies one file."""
+    try:
+        meta = fetch_json(f"https://api.github.com/repos/{full}", token)
+        branch = meta.get("default_branch") or "main"
+        tree = fetch_json(f"https://api.github.com/repos/{full}/git/trees/{urllib.parse.quote(branch)}?recursive=1", token)
+    except Exception as e:
+        log.append(f"| Expand `{full}` | error: {e} |")
+        return []
+    exts = set(COMMENT)
+    paths = [t["path"] for t in tree.get("tree", []) if t.get("type") == "blob" and t["path"] not in seen
+             and Path(t["path"]).suffix.lower() in exts and (t.get("size") or 0) <= EXPAND_MAX_BYTES
+             and not any(part in SKIP_DIRS for part in Path(t["path"]).parts)]
+    cap = getattr(args, "expand_files", EXPAND_FILES)
+    out = []
+    for path in paths[:cap]:
+        try:
+            text = fetch(f"https://api.github.com/repos/{full}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(branch)}",
+                         token, "application/vnd.github.raw").decode("utf-8", "ignore")
+        except Exception:
+            continue
+        r = scan_file(text, Path(path).suffix.lower(), data, args.min_score)
+        if r:
+            r.update(suspect=f"https://github.com/{full}/blob/{branch}/{path}", repo=full)
+            out.append(r)
+    more = f", {len(paths) - cap} more not fetched" if len(paths) > cap else ""
+    log.append(f"| Expand `{full}` | {min(len(paths), cap)} file(s) scanned, {len(out)} matched{more} |")
+    return out
+
+
 def plan_queries(queries: list[dict], limit: int, week: int) -> tuple[list[dict], str]:
     """Marker and canary queries every time; lead queries (strings, identifiers) rotate week by week,
     so a vault with more leads than one hunt can search covers all of them over a few weeks."""
@@ -2282,6 +2375,15 @@ def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
                 meta_cache[full] = {}
         r.update(suspect=it["html_url"], repo=full, repo_meta=meta_cache[full])
         findings.append(r)
+    # Expand each repo that a verified file or a marker/canary hit came from, then grade repos as a whole.
+    suspects = list(dict.fromkeys([r["repo"] for r in findings] +
+                                  [full for (full, _), it in hits.items()
+                                   if any(q["q"] == x and q.get("strength") != "lead" for q in queries for x in it["queries"])]))
+    for full in suspects[: getattr(args, "expand_repos", 10)]:
+        seen = {p for (f, p) in hits if f == full}
+        for r in expand_repo(full, data, token, args, seen, log):
+            r["repo_meta"] = meta_cache.get(full, {})
+            findings.append(r)
     return findings, leads
 
 
@@ -2315,9 +2417,11 @@ def cmd_hunt(args):
     if "npm" in sources:
         print("\n📦 npm")
         findings += hunt_npm(data, args.max_packages, args.min_score, log)
+    verdicts = repo_verdicts(findings)
     findings.sort(key=lambda r: GRADES.index(r["grade"]))
     print_findings(findings)
-    extra = []
+    print_repos(verdicts)
+    extra = repo_table(verdicts)
     if fork_rows:
         extra += ["## Forks that removed attribution", "",
                   "Forking is normal. These forks also removed the license file or the markers.", "",
@@ -2325,8 +2429,172 @@ def cmd_hunt(args):
     extra += ["## Sources searched", "", "| Source | Result |", "|---|---|", *log, ""]
     if leads:
         extra += ["## Leads not confirmed by any layer", "", *leads, ""]
-    write_report(data, findings, f"hunt ({', '.join(sources) or 'nothing'})", report_path(args, data, vault, "hunt"), extra)
+    report = report_path(args, data, vault, "hunt")
+    alert = [v["repo"] for v in verdicts]
+    ledger = None
+    if getattr(args, "ledger", None):
+        ledger = load_ledger(Path(args.ledger))
+        alert = ledger_update(ledger, data["name"], verdicts)
+        save_ledger(Path(args.ledger), ledger)
+        if verdicts:
+            print(f"\n{len(alert)} new suspect repo(s); {len(verdicts) - len(alert)} already in the ledger.")
+    write_report(data, findings, f"hunt ({', '.join(sources) or 'nothing'})", report, extra)
+    if getattr(args, "summary", None):
+        write_summary(Path(args.summary), data, findings, verdicts, alert, ledger, report)
 
+
+
+# ============================================================================ findings ledger
+# Every suspect repo a hunt finds is recorded once, with what you decided about it, so the next hunt reports only
+# what's new: one issue per new suspect repo, not one issue per run repeating last week's findings.
+LEDGER_STATES = ("new", "known", "credited", "allowed", "dismissed")
+QUIET = {"credited", "allowed", "dismissed"}   # never alerted again, unless the evidence gets stronger
+ISSUE_PREFIX = "TrapR suspect: "
+
+
+def load_ledger(path: Path | None) -> dict:
+    if path and path.exists():
+        try:
+            d = json.loads(path.read_text())
+            if isinstance(d, dict) and isinstance(d.get("projects"), dict):
+                return d
+        except Exception:
+            pass
+    return {"version": 1, "projects": {}}
+
+
+def save_ledger(path: Path, ledger: dict):
+    path.write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+
+
+def ledger_update(ledger: dict, project: str, verdicts: list[dict]) -> list[str]:
+    """Record this hunt's repo verdicts. Returns the repos to alert about: first seen now, or seen before in a
+    quiet state with stronger evidence than when you triaged them."""
+    repos = ledger["projects"].setdefault(project, {"repos": {}})["repos"]
+    today = str(dt.date.today())
+    alert = []
+    for v in verdicts:
+        e = repos.get(v["repo"])
+        if e is None:
+            repos[v["repo"]] = {"state": "new", "first_seen": today, "last_seen": today, "grade": v["grade"],
+                                "files": v["files"]}
+            alert.append(v["repo"])
+            continue
+        stronger = GRADES.index(v["grade"]) < GRADES.index(e.get("triaged_grade") or e.get("grade", "moderate"))
+        if e.get("state") in QUIET | {"known"} and stronger:
+            e["state"], e["note"] = "new", f"evidence grew to {v['grade']} after you marked it {e['state']}"
+            alert.append(v["repo"])
+        e.update(last_seen=today, grade=v["grade"], files=v["files"])
+    return alert
+
+
+def ledger_set(ledger: dict, repo: str, state: str, project: str | None = None, note: str | None = None) -> list[str]:
+    if state not in LEDGER_STATES:
+        sys.exit(f"Unknown state {state!r}. Choose from {', '.join(LEDGER_STATES)}.")
+    projects = [project] if project else [p for p, d in ledger["projects"].items() if repo in d["repos"]] or []
+    if not projects:
+        sys.exit(f"{repo} isn't in the ledger. Pass --project to add it.")
+    for p in projects:
+        e = ledger["projects"].setdefault(p, {"repos": {}})["repos"].setdefault(
+            repo, {"first_seen": str(dt.date.today()), "grade": "moderate", "files": 0})
+        e["state"] = state
+        e["triaged_grade"] = e.get("grade", "moderate")
+        if note:
+            e["note"] = note
+    return projects
+
+
+def issue_title(repo: str, project: str) -> str:
+    return f"{ISSUE_PREFIX}{repo} ({project})"
+
+
+def ledger_from_issues(ledger: dict, issues: list[dict]) -> int:
+    """Take triage decisions from GitHub issues: a label `trapr:<state>` sets the state; an issue closed with
+    no state label means known."""
+    n = 0
+    for it in issues:
+        m = re.fullmatch(re.escape(ISSUE_PREFIX) + r"(\S+) \((.+)\)", it.get("title", ""))
+        if not m:
+            continue
+        labels = [(lb.get("name") if isinstance(lb, dict) else lb) or "" for lb in it.get("labels", [])]
+        states = [lb.split(":", 1)[1] for lb in labels if lb.startswith("trapr:") and lb.split(":", 1)[1] in LEDGER_STATES]
+        state = states[0] if states else ("known" if str(it.get("state", "")).lower() == "closed" else None)
+        if not state:
+            continue
+        e = ledger["projects"].setdefault(m.group(2), {"repos": {}})["repos"].get(m.group(1))
+        if e is not None and e.get("state") == state:
+            continue
+        ledger_set(ledger, m.group(1), state, m.group(2))
+        n += 1
+    return n
+
+
+def write_summary(path: Path, data: dict, findings: list[dict], verdicts: list[dict], alert: list[str],
+                  ledger: dict | None, report: Path):
+    counts = Counter(r["grade"] for r in findings)
+    states = (ledger or {}).get("projects", {}).get(data["name"], {}).get("repos", {})
+    path.write_text(json.dumps({
+        "project": data["name"], "report": str(report),
+        "counts": {g: counts[g] for g in GRADES},
+        "repos": [{**{k: v[k] for k in ("repo", "grade", "files", "why")}, "originals": len(v["originals"]),
+                   "state": states.get(v["repo"], {}).get("state", "new"), "alert": v["repo"] in alert,
+                   "files_list": [r["suspect"] for r in findings if r.get("repo") == v["repo"]][:20]}
+                  for v in verdicts],
+        "alert": alert}, indent=2) + "\n")
+
+
+def cmd_triage(args):
+    path = Path(args.ledger)
+    ledger = load_ledger(path)
+    if args.from_issues:
+        n = ledger_from_issues(ledger, json.loads(Path(args.from_issues).read_text()))
+        save_ledger(path, ledger)
+        print(f"{n} triage decision(s) taken from issues.")
+        return
+    if args.repo and args.state:
+        done = ledger_set(ledger, args.repo, args.state, args.project, args.note)
+        save_ledger(path, ledger)
+        print(f"{args.repo}: {args.state} ({', '.join(done)})")
+        return
+    rows = [(p, r, e) for p, d in sorted(ledger["projects"].items()) for r, e in sorted(d["repos"].items())]
+    if not rows:
+        print("The ledger is empty.")
+    for p, r, e in rows:
+        print(f"{e.get('state', 'new'):10} {ICON.get(e.get('grade'), ' ')} {r:40} {p:20} last seen {e.get('last_seen', '?')}"
+              + (f"  ({e['note']})" if e.get("note") else ""))
+
+
+def cmd_alerts(args):
+    """Turn hunt summaries into issue bodies (one per repo to alert about) and totals for a workflow."""
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    totals = Counter()
+    table = ["| Project | Definitive | Strong | Moderate | New suspect repos |", "|---|---|---|---|---|"]
+    n = 0
+    for sp in sorted(args.summaries):
+        try:
+            sm = json.loads(Path(sp).read_text())
+        except Exception:
+            continue
+        totals.update(sm["counts"])
+        new = [r for r in sm["repos"] if r["alert"]]
+        totals["new"] += len(new)
+        c = sm["counts"]
+        table.append(f"| {sm['project']} | {c['definitive']} | {c['strong']} | {c['moderate']} | {len(new)} |")
+        for r in new:
+            n += 1
+            (out / f"{n:03d}.title").write_text(issue_title(r["repo"], sm["project"]) + "\n")
+            body = [f"{ICON[r['grade']]} **{r['grade']}**: {r['files']} file(s) in "
+                    f"[{r['repo']}](https://github.com/{r['repo']}) match **{sm['project']}**. {r['why'].capitalize()}.", "",
+                    *[f"- {u}" for u in r["files_list"]], "",
+                    "Decide what this is with a label, and TrapR won't raise it again unless the evidence grows:",
+                    "`trapr:credited` (they credit you), `trapr:allowed` (you're fine with it), "
+                    "`trapr:dismissed` (not a copy). Closing it with no label means known.", "",
+                    f"Full report: `{Path(sm['report']).name}` in this run's **trapr-reports** artifact."]
+            (out / f"{n:03d}.md").write_text("\n".join(body) + "\n")
+    (out / "table.md").write_text("\n".join(table) + "\n")
+    for k in ("definitive", "strong", "moderate", "new"):
+        print(f"{k}={totals[k]}")
 
 
 # ============================================================================ MCP server
@@ -2895,6 +3163,20 @@ def main():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
 
+    p = sub.add_parser("triage", help="record what a suspect repo is (credited, allowed, dismissed, known), or list the ledger")
+    p.set_defaults(fn=cmd_triage)
+    p.add_argument("repo", nargs="?", help="owner/repo")
+    p.add_argument("state", nargs="?", choices=LEDGER_STATES)
+    p.add_argument("--ledger", default="trapr-findings.json")
+    p.add_argument("--project", help="vault name, when the repo is new to the ledger or in several projects")
+    p.add_argument("--note")
+    p.add_argument("--from-issues", metavar="JSON", help="take decisions from `gh issue list --state all --json title,labels,state`")
+
+    p = sub.add_parser("alerts", help="turn hunt summaries into one issue body per new suspect repo (for workflows)")
+    p.set_defaults(fn=cmd_alerts)
+    p.add_argument("summaries", nargs="+")
+    p.add_argument("--out", default="trapr-reports/issues")
+
     p = sub.add_parser("refresh", help="re-fingerprint after code changes (same key)")
     p.set_defaults(fn=cmd_refresh)
     p.add_argument("--vault", required=True)
@@ -2953,6 +3235,10 @@ def main():
     p.add_argument("--max-forks", type=int, default=300)
     p.add_argument("--max-packages", type=int, default=15, help="per registry")
     p.add_argument("--max-files", type=int, default=200)
+    p.add_argument("--ledger", help="findings ledger (JSON): record each suspect repo and report only new ones")
+    p.add_argument("--summary", help="also write a JSON summary of this hunt (counts, repos, what's new)")
+    p.add_argument("--expand-repos", type=int, default=10, help="suspect repos whose other files are scanned too")
+    p.add_argument("--expand-files", type=int, default=EXPAND_FILES, help="files scanned per expanded repo")
     p.add_argument("--pause", type=float, default=7.0, help="seconds between searches (rate limit)")
     p.add_argument("--min-score", type=float, default=0.35)
     p.add_argument("--report")
