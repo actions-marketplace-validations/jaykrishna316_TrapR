@@ -9,7 +9,13 @@ Offline and deterministic. The corpus is Python's own standard library, split in
   * ORIGINALS   - "your project": protected with TrapR (markers on, canaries off, so only the structural
                   layers are measured; canaries and markers are exact and tested elsewhere)
   * NEGATIVES   - unrelated code that must never be flagged
-  * (background modules for boilerplate filtering live in trapr.py and are disjoint from both)
+  * SMALL       - a second project of small modules (a constants table, short helpers), the case where a few
+                  shared fingerprints with unrelated code once read as a copy (token.py vs logging/handlers.py),
+                  checked against every other standard-library module
+  * JS          - a third project of JavaScript files from npm's own commands, checked against files from npm's
+                  third-party dependencies (skipped when npm isn't installed)
+Boilerplate filtering uses only the protected project itself (fingerprints shared by 4+ of its files), so no
+corpus is shared between groups.
 
 Each original file is disguised the way a copier would disguise it, then scored with `scan_file`:
   stripped     markers, comments and docstrings removed
@@ -27,6 +33,7 @@ import ast
 import builtins
 import json
 import random
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -47,6 +54,8 @@ NEGATIVES = ["argparse", "csv", "gettext", "glob", "gzip", "hmac", "imaplib", "i
              "socket", "socketserver", "stat", "string", "stringprep", "struct", "subprocess", "symtable",
              "tabnanny", "tarfile", "tempfile", "threading", "timeit", "token", "tokenize", "trace", "traceback",
              "tracemalloc", "types", "uuid", "wave", "weakref", "zipapp"]
+SMALL = ["token", "bisect", "stat", "opcode", "abc", "codeop", "nturl2path", "numbers"]
+JS_ORIGINALS = ["audit", "cache", "config", "diff", "doctor", "outdated", "profile", "publish"]
 DISGUISES = ["stripped", "renamed", "reordered", "partial", "single"]
 FLOOR = HERE / "tests" / "benchmark_floor.json"
 
@@ -156,13 +165,13 @@ def partial(text: str, host: str, seed: int, single: bool = False) -> str | None
 
 
 # ---------------------------------------------------------------------------- run
-def build(tmp: Path) -> tuple[dict, Path]:
+def build(tmp: Path, files: dict[str, str] | None = None) -> tuple[dict, Path]:
     repo = tmp / "project"
     repo.mkdir()
-    for m in ORIGINALS:
-        t = src(m)
-        if t:
-            (repo / f"{m}.py").write_text(t)
+    if files is None:
+        files = {f"{m}.py": t for m in ORIGINALS if (t := src(m))}
+    for name, t in files.items():
+        (repo / name).write_text(t)
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "-c", "user.email=b@b", "-c", "user.name=b", "add", "-A"], cwd=repo, check=True)
     subprocess.run(["git", "-c", "user.email=b@b", "-c", "user.name=b", "commit", "-qm", "i"], cwd=repo, check=True)
@@ -170,6 +179,83 @@ def build(tmp: Path) -> tuple[dict, Path]:
     subprocess.run([sys.executable, str(HERE / "trapr.py"), "protect", "--repo-dir", str(repo), "--vault", str(vault),
                     "--canaries", "0", "--no-timestamp"], check=True, capture_output=True)
     return ts.load_vault(vault), repo
+
+
+def all_stdlib() -> list[str]:
+    out = []
+    for p in sorted(list(STDLIB.glob("*.py")) + list(STDLIB.glob("*/*.py"))):
+        rel = p.relative_to(STDLIB).with_suffix("").as_posix()
+        if not any(x in rel for x in ("test", "idlelib", "site-packages", "__main__", "lib2to3")):
+            out.append(rel)
+    return out
+
+
+def npm_dir() -> Path | None:
+    npm = shutil.which("npm")
+    if not npm:
+        return None
+    d = Path(npm).resolve().parent.parent
+    return d if (d / "lib" / "commands").is_dir() else None
+
+
+def _unmark(text: str, data: dict) -> str:
+    return "\n".join(ln for ln in text.splitlines() if f"{data['ptag']}-" not in ln and "SPDX" not in ln)
+
+
+def run_small(res: dict):
+    """Small originals: copies are still caught; no other standard-library module is flagged."""
+    with tempfile.TemporaryDirectory(prefix="trapr-bench-small-") as d:
+        data, repo = build(Path(d), {f"{m}.py": t for m in SMALL if (t := src(m))})
+        for k in ("small stripped", "small renamed"):
+            res[k] = {"n": 0, "moderate+": 0, "strong+": 0}
+        for i, p in enumerate(sorted(repo.glob("*.py"))):
+            orig = _unmark(p.read_text(), data)
+            for k, v in (("small stripped", stripped(orig)), ("small renamed", renamed(orig, i))):
+                g = grade(v, data)
+                res[k]["n"] += 1
+                res[k]["moderate+"] += g in ("moderate", "strong", "definitive")
+                res[k]["strong+"] += g in ("strong", "definitive")
+        neg = {"n": 0, "moderate+": 0, "strong+": 0, "flagged": []}
+        for m in all_stdlib():
+            if m in SMALL or not (t := src(m)):
+                continue
+            g = grade(t, data)
+            neg["n"] += 1
+            neg["moderate+"] += g in ("moderate", "strong", "definitive")
+            neg["strong+"] += g in ("strong", "definitive")
+            if g:
+                neg["flagged"].append(f"{m}:{g}")
+        res["UNRELATED to small originals"] = neg
+
+
+def run_js(res: dict):
+    """JavaScript: comment-stripped copies are caught; files of unrelated packages are not flagged."""
+    npm = npm_dir()
+    if not npm:
+        return
+    files = {f"{m}.js": (npm / "lib" / "commands" / f"{m}.js").read_text() for m in JS_ORIGINALS
+             if (npm / "lib" / "commands" / f"{m}.js").exists()}
+    with tempfile.TemporaryDirectory(prefix="trapr-bench-js-") as d:
+        data, repo = build(Path(d), files)
+        res["js stripped"] = {"n": 0, "moderate+": 0, "strong+": 0}
+        for p in sorted(repo.glob("*.js")):
+            v = ts.strip_comments(_unmark(p.read_text(), data), ".js")
+            r = ts.scan_file(v, ".js", data)
+            g = r["grade"] if r else None
+            res["js stripped"]["n"] += 1
+            res["js stripped"]["moderate+"] += g in ("moderate", "strong", "definitive")
+            res["js stripped"]["strong+"] += g in ("strong", "definitive")
+        neg = {"n": 0, "moderate+": 0, "strong+": 0, "flagged": []}
+        others = sorted(p for p in (npm / "node_modules").glob("*/lib/*.js") if p.stat().st_size > 1500)[:150]
+        for p in others:
+            r = ts.scan_file(p.read_text(errors="replace"), ".js", data)
+            g = r["grade"] if r else None
+            neg["n"] += 1
+            neg["moderate+"] += g in ("moderate", "strong", "definitive")
+            neg["strong+"] += g in ("strong", "definitive")
+            if g:
+                neg["flagged"].append(f"{p.parent.parent.name}/{p.name}:{g}")
+        res["UNRELATED JavaScript"] = neg
 
 
 def grade(text: str, data: dict) -> str | None:
@@ -211,7 +297,9 @@ def run() -> dict:
             if g:
                 neg["flagged"].append(f"{m}:{g}")
         res["UNRELATED (false positives)"] = neg
-        return res
+    run_small(res)
+    run_js(res)
+    return res
 
 
 def table(res: dict) -> str:
@@ -226,9 +314,9 @@ def table(res: dict) -> str:
 if __name__ == "__main__":
     res = run()
     print(table(res))
-    neg = res["UNRELATED (false positives)"]
-    if neg["flagged"]:
-        print("\nflagged unrelated modules:", ", ".join(neg["flagged"]))
+    for k, neg in res.items():
+        if neg.get("flagged"):
+            print(f"\nflagged ({k}):", ", ".join(neg["flagged"]))
     if "--json" in sys.argv:
         print(json.dumps({k: {x: v[x] for x in ("n", "moderate+", "strong+")} for k, v in res.items()}))
     if "--check" in sys.argv and FLOOR.exists():

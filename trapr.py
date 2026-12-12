@@ -36,6 +36,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -571,7 +572,7 @@ def _py_safe(body, names, prefix=""):
             keep.append(n)
             if isinstance(n, pyast.FunctionDef):
                 npos = len(a.posonlyargs) + len(a.args) - (1 if prefix else 0)
-                if npos >= 2 or a.vararg:
+                if npos >= 1 or a.vararg:     # one argument too: a copy may build the bucket count in
                     names.append(prefix + n.name)
         elif isinstance(n, pyast.ClassDef):
             if any(not isinstance(b, (pyast.Name, pyast.Attribute)) for b in n.bases):
@@ -677,9 +678,9 @@ if HAS_TIMER:
 for name in d["names"]:
     try:
         parts = name.split(".")
-        res = []
+        forms = {}
         if HAS_TIMER:
-            signal.setitimer(signal.ITIMER_REAL, 2.0)   # 2 s budget per function, all probes included
+            signal.setitimer(signal.ITIMER_REAL, 2.0)   # 2 s budget per function, all forms and probes included
         try:
             if len(parts) == 1:
                 fn = ns[parts[0]]
@@ -689,66 +690,187 @@ for name in d["names"]:
                     fn = getattr(object.__new__(cls), parts[1])
                 except Exception:
                     fn = getattr(cls, parts[1])
-            for k in d["probes"]:
-                res.append(int(fn(k, d["mod"])))
+            # f(key, n) at each bucket count, then f(key) for copies that build the bucket count in
+            calls = [("m:%d" % m, (lambda k, m=m: fn(k, m))) for m in d["mods"]]
+            if d.get("one"):
+                calls.append(("one", lambda k: fn(k)))
+            for form, call in calls:
+                try:
+                    forms[form] = [int(call(k)) for k in d["probes"]]
+                except TimeoutError:
+                    raise
+                except Exception:
+                    pass
+        except TimeoutError:
+            pass
         finally:
             if HAS_TIMER:
                 signal.setitimer(signal.ITIMER_REAL, 0)
-        print(json.dumps({name: res}), flush=True)   # stream: a later hang can't hide earlier results
+        if forms:
+            print(json.dumps({name: forms}), flush=True)   # stream: a later hang can't hide earlier results
     except BaseException:
         pass
 '''
 _JS_RUNNER = r'''
 let data = "";
 process.stdin.on("data", c => data += c).on("end", () => {
-  const d = JSON.parse(data), out = {};
+  const d = JSON.parse(data);
+  let src = d.src;
+  if (d.lang === "ts") {   // Node 22.13+ strips TypeScript types itself; no compiler needed
+    try { src = require("node:module").stripTypeScriptTypes(src); } catch (e) { return; }
+  }
   for (const name of d.names) {
     try {
       const parts = name.split(".");
       let fn, self = undefined;
       if (parts.length === 1) {
-        fn = new Function(d.src + `\n;return ${parts[0]};`)();
+        fn = new Function(src + `\n;return ${parts[0]};`)();
       } else {   // a method: call it on a bare instance (no constructor), or as a static
-        const C = new Function(d.src + `\n;return ${parts[0]};`)();
+        const C = new Function(src + `\n;return ${parts[0]};`)();
         self = Object.create(C.prototype);
         fn = C.prototype[parts[1]] || C[parts[1]];
         if (fn === C[parts[1]]) self = C;
       }
-      const res = d.probes.map(k => { const v = fn.call(self, k, d.mod);
-        if (typeof v !== "number" && typeof v !== "bigint") throw 0; return Number(v); });
-      process.stdout.write(JSON.stringify({[name]: res}) + "\n");
+      if (typeof fn !== "function") continue;
+      const calls = d.mods.map(m => ["m:" + m, k => fn.call(self, k, m)]);
+      if (d.one) calls.push(["one", k => fn.call(self, k)]);
+      const forms = {};
+      const t0 = Date.now();
+      for (const [form, call] of calls) {
+        if (Date.now() - t0 > 2000) break;   // 2 s budget per function, like the Python runner
+        try {
+          forms[form] = d.probes.map(k => { const v = call(k);
+            if (typeof v !== "number" && typeof v !== "bigint") throw 0;
+            const n = Number(v); if (!Number.isFinite(n)) throw 0; return n; });
+        } catch (e) {}
+      }
+      if (Object.keys(forms).length) process.stdout.write(JSON.stringify({[name]: forms}) + "\n");
     } catch (e) {}
   }
 });
 '''
 
 
+# Bucket counts tried when a candidate takes two arguments. MOD is the one the vault's expected outputs use;
+# the others are what real code passes (percentages, shard counts, 32-bit masks).
+HARNESS_MODS = [MOD, 100, 1000, 10, 16, 256, 1 << 16, 1 << 31, 1 << 32]
+EXTRA_PROBES = 6            # derived probes added to each canary's 6, so small bucket counts are still conclusive
+DEFINITIVE_BITS = 40        # a full match must be at least this unlikely by chance (2^-40) to be definitive
+MOD_DEFINITIVE = 4          # of the 6 vault probes at MOD; 4 matches alone is about 1 in 2^124 by chance
+
+
+def canary_probes(c: dict) -> list[str]:
+    """The canary's 6 secret probes plus 6 derived from them. The derived ones need no key (the vault's
+    canary parameters give their expected values) and are as unpredictable as the probes they come from."""
+    return list(c["probes"]) + [hashlib.sha256(f"trapr-extra:{k}".encode()).hexdigest()[:16]
+                                for k in c["probes"][:EXTRA_PROBES]]
+
+
+def canary_raw(key: str, c: dict) -> int:
+    """The canary's value before the final reduction (every kind is below 2^32)."""
+    return canary_ref(key, 1 << 64, c)
+
+
+def _smallest_modulus(raw: list[int], got: list[int]) -> int | None:
+    """The smallest n >= 2 with raw[i] % n == got[i] for every probe, or None. n must divide every
+    raw[i] - got[i] and exceed every got[i]; such an n exists exactly when the gcd of the differences does."""
+    if any(g < 0 or g > r for g, r in zip(got, raw)):
+        return None
+    g = 0
+    for r, v in zip(raw, got):
+        g = math.gcd(g, r - v)
+    lo = max(got) + 1
+    if g == 0 or g < lo:
+        return None
+    best, i = g, 1
+    while i * i <= g:
+        if g % i == 0:
+            for dv in (i, g // i):
+                if lo <= dv < best and dv >= 2:
+                    best = dv
+        i += 1
+    return best
+
+
+def match_forms(forms: dict, c: dict) -> dict | None:
+    """Compare one function's outputs, under every call form tried, with one canary.
+
+    f(key, MOD) is compared on the 6 vault probes; 4 or more matches is definitive. Any other bucket count, and
+    f(key) with a bucket count built in (or none: the raw hash), must match all 12 probes, and the chance of that
+    must be below 2^-40, so small bucket counts like 10 still count but 2 or 3 never do."""
+    probes = canary_probes(c)
+    n6 = len(c["probes"])
+    best = None
+    for form, got in forms.items():
+        if not isinstance(got, list) or len(got) != len(probes):
+            continue
+        if form == f"m:{MOD}":
+            hits = sum(a == b for a, b in zip(got[:n6], c["expected"]))
+            if hits:
+                cand = {"matched": hits, "total": n6, "form": "two", "modulus": MOD,
+                        "definitive": hits >= MOD_DEFINITIVE}
+            else:
+                continue
+        elif form.startswith("m:"):
+            m = int(form[2:])
+            want = [canary_ref(k, m, c) for k in probes]
+            if got != want or len(set(got)) < 3:
+                continue
+            cand = {"matched": len(probes), "total": len(probes), "form": "two", "modulus": m,
+                    "definitive": len(probes) * math.log2(m) >= DEFINITIVE_BITS}
+        else:
+            raw = [canary_raw(k, c) for k in probes]
+            if got == raw:
+                n = None
+            else:
+                n = _smallest_modulus(raw, got)
+                if n is None:
+                    continue
+            if len(set(got)) < 3:
+                continue
+            bits = len(probes) * math.log2(n) if n else 32 * len(probes)
+            if bits < DEFINITIVE_BITS:
+                continue
+            cand = {"matched": len(probes), "total": len(probes), "form": "one", "modulus": n, "definitive": True}
+        key = (cand["definitive"], cand["matched"] / cand["total"])
+        if best is None or key > (best["definitive"], best["matched"] / best["total"]):
+            best = cand
+    return best
+
+
 def canary_behavior(src: str, names: list[str], lang: str, canaries: dict) -> list[dict]:
-    """Run every candidate function once on the union of all canaries' probes (one sandboxed process)."""
+    """Run every candidate function on the union of all canaries' probes (one sandboxed process), as
+    f(key, n) at several bucket counts and as f(key), and match each against every canary."""
     if not names:
         return []
     order = [(cname, c) for cname, c in canaries.items()]
-    probes = [k for _, c in order for k in c["probes"]]
+    probes = [k for _, c in order for k in canary_probes(c)]
     out = []
-    for fname, got in run_harness(src, names, lang, probes).items():
+    for fname, forms in run_harness(src, names, lang, probes, mods=HARNESS_MODS, one=True).items():
         i = 0
         for cname, c in order:
-            part = got[i:i + len(c["probes"])]
-            i += len(c["probes"])
-            hits = sum(a == b for a, b in zip(part, c["expected"]))
-            if hits:
-                out.append({"function": fname, "canary": cname, "matched": hits, "total": len(c["expected"])})
+            n = len(canary_probes(c))
+            part = {f: v[i:i + n] for f, v in forms.items() if isinstance(v, list)}
+            i += n
+            m = match_forms(part, c)
+            if m:
+                out.append({"function": fname, "canary": cname, **m})
     return out
 
 
-def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeout: float = 20) -> dict:
+def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeout: float = 30,
+                mods: list[int] | None = None, one: bool = False) -> dict:
+    """Run the named functions in a sandboxed process. With `mods` left out, returns {name: [f(k, MOD)]}
+    (the original call form); with `mods`, returns {name: {"m:<n>": [...], "one": [...]}}."""
     if not names:
         return {}
-    payload = json.dumps({"src": src, "names": names, "probes": probes, "mod": MOD})
+    legacy = mods is None
+    payload = json.dumps({"src": src, "names": names, "probes": probes, "mods": [MOD] if legacy else mods,
+                          "one": one, "lang": lang})
     with tempfile.TemporaryDirectory(prefix="trapr-run-") as tmp:
         if lang == "py":
             cmd = [sys.executable, "-I", "-c", _PY_RUNNER]
-        elif lang == "js" and shutil.which("node"):
+        elif lang in ("js", "ts") and shutil.which("node"):
             (Path(tmp) / "run.cjs").write_text(_JS_RUNNER)
             cmd = ["node", str(Path(tmp) / "run.cjs")]
         else:
@@ -767,6 +889,8 @@ def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeou
                 out.update(json.loads(line))
             except Exception:
                 pass
+        if legacy:
+            return {k: v[f"m:{MOD}"] for k, v in out.items() if isinstance(v, dict) and f"m:{MOD}" in v}
         return out
 
 
@@ -920,7 +1044,9 @@ that imports it. Treat them as leads, not evidence.
 - **Canary constants:** does it contain a seed or multiplier from **Canary reference** (hex or decimal)?
 - **Canary behavior:** if it contains a hash/bucket function that might be the canary, copy *only that
   function* into a scratch file. Call it as `f(probe, 2147483647)` for each probe and compare with the expected
-  outputs. 6/6 matches is definitive (≈1 in 2^186 by chance).
+  outputs. 4 or more of 6 matches is definitive (6/6 is ≈1 in 2^186 by chance). A copy may also take only the key
+  (`f(probe)`) with its own bucket count built in, or return the raw hash: `trapr.py verify` tries those forms too,
+  on 12 probes, and calls a full match definitive when it is at least 1 in 2^40 by chance.
 - **Structure:** fetch the original file listed in the marker table from {repo_url} and compare. Look for
   the same functions in the same order and the same control flow, only renamed or restyled.
 
@@ -932,8 +1058,8 @@ match means the model saw this code, in training or by fetching it. Never paste 
 ### Step 3: Grade the evidence
 | Grade | Criteria |
 |---|---|
-| **Definitive** | A known marker, OR canary behavior 6/6 |
-| **Strong** | Project tag with an unknown file suffix, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR moderate evidence from two different layers |
+| **Definitive** | A known marker with some of its file's code (or a file too small to compare), OR canary behavior (4+/6 at the reference bucket count, or 12/12 in another call form) |
+| **Strong** | Project tag with an unknown file suffix, OR a known marker without its file's code, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR moderate evidence from two different layers |
 | **Moderate** | Structural similarity 35–60%, OR at least one function copied, OR one canary constant of 9+ digits in source code (a lone shorter constant, or any constant in a data file, is coincidence) |
 | **Lead only** | Matched a string/identifier query but no verification layer fired |
 
@@ -1026,8 +1152,7 @@ def write_vault(path: Path, data: dict) -> None:
 
 
 def serializable(data: dict) -> dict:
-    out = dict(data)
-    out.pop("_ucommon", None)
+    out = {k: v for k, v in data.items() if not k.startswith("_")}   # caches and run-time policy stay out
     out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])]}
                     for k, v in data["files"].items()}
     return out
@@ -1463,6 +1588,20 @@ jobs:
 GRADES = ["definitive", "strong", "moderate"]
 MIN_FP = 15       # originals with fewer fingerprints than this are skipped structurally
 MIN_SHARED = 10   # a structural match needs at least this many shared fingerprints
+SMALL_FP = 40     # originals with fewer fingerprints than this need the token and AST layers to agree
+FILE_COMMON = 4   # a token/AST fingerprint found in this many of your own files is boilerplate, not evidence
+
+
+def file_common(data: dict) -> dict[str, set[int]]:
+    """Fingerprints shared by many of the owner's own files (license headers, import blocks, `if __name__`),
+    plus the vault's background stoplist. Neither says which file was copied, so neither counts. Cached per vault."""
+    if "_fcommon" not in data:
+        out = {}
+        for layer in ("tok", "ast"):
+            c = Counter(fp for f in data["files"].values() for fp in f[layer])
+            out[layer] = {fp for fp, n in c.items() if n >= FILE_COMMON} | set(data.get("_stop", {}).get(layer, ()))
+        data["_fcommon"] = out
+    return data["_fcommon"]
 
 
 def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict | None:
@@ -1472,6 +1611,8 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
         (markers_known if m.group(1) in known else markers_unknown).append(known.get(m.group(1), m.group(0)))
     fps = fingerprints(text, ext)
     common = unit_common(data)
+    fcommon = file_common(data)
+    shared_by: dict[str, int] = {}
     ufps = winnow(unit_tokens(text, ext), UNIT_K, 6) if any(f.get("units") for f in data["files"].values()) else set()
     struct = []
     for rel, f in data["files"].items():
@@ -1485,15 +1626,20 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
             if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN:
                 row["units"] += 1
                 row["unit_mass"] += hit
+        small = False
         for layer in ("tok", "ast"):
-            orig = f[layer]
+            orig = f[layer] - fcommon[layer]
             if len(orig) < MIN_FP:          # too small to fingerprint meaningfully
                 continue
+            small = small or len(orig) < SMALL_FP
             shared = len(orig & fps[layer])
+            shared_by[rel] = max(shared_by.get(rel, 0), shared)
             if shared >= MIN_SHARED:        # evidence floor: a few boilerplate lines aren't a copy
                 row[layer] = round(shared / len(orig), 3)
                 row["shared"] = max(row["shared"], shared)
-        row["score"] = max(row["tok"], row["ast"])
+        # A small original (a constants table, a short helper module) shares its few fingerprints with much
+        # unrelated code in one layer or the other; only a copy matches both. The layers must agree.
+        row["score"] = min(row["tok"], row["ast"]) if small else max(row["tok"], row["ast"])
         if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE:
             struct.append(row)
     struct.sort(key=lambda r: (-r["score"], -r["unit_mass"]))
@@ -1504,7 +1650,7 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
     behavior = []
     lang = "py" if ext == ".py" else "js" if ext in JS_EXT else None
     # every canary kind uses arithmetic; files without any of these can't contain one
-    if data["canaries"] and lang and any(t in text for t in ("^", "%", "&", "imul", "xor", "mod")):
+    if data["canaries"] and lang and any(t in text for t in ("^", "%", "&", "imul", "xor", "mod", ">>", "<<", "*")):
         behavior = canary_behavior(*harness(text, ext), lang, data["canaries"])
     if not (markers_known or markers_unknown or struct or behavior):
         # Only canary constants matched. A copy keeps a canary's math, so all its constants travel together;
@@ -1513,21 +1659,29 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
                   if len(h) >= 2 or canary_consts(data["canaries"][n])[h[0]] >= 10**8}
         if not consts:
             return None
-    full = any(b["matched"] == b["total"] for b in behavior)
+    full = any(b.get("definitive") for b in behavior)
+    # A marker proves a line of your file is here; content proves the code is. A marker with none of its file's
+    # code (quoted in an issue, pasted into a notice, a header left on a rewritten file) is strong, not definitive.
+    unit_hit = {r["original"] for r in struct if r["units"]}
+    corroborated = [m for m in markers_known
+                    if m not in shared_by and not data["files"].get(m, {}).get("units")   # too small to compare
+                    or shared_by.get(m, 0) >= MIN_SHARED or m in unit_hit or full]
+    uncorroborated = [m for m in markers_known if m not in corroborated]
     top = struct[0]["score"] if struct else 0
     units_strong = any(r["unit_mass"] >= UNIT_STRONG and r["units"] >= 2 for r in struct)
     # Moderate evidence from two different layers (whole-file shape, copied functions, a canary constant) counts as
     # strong. Each layer alone flagged none of 4,700+ unrelated real files (tests/benchmark.py and the calibration
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
     layers = sum([top >= 0.35, any(r["unit_mass"] >= UNIT_MODERATE for r in struct), bool(consts)])
-    if markers_known or full:
+    if corroborated or full:
         grade = "definitive"
-    elif (markers_unknown or any(len(h) == 2 for h in consts.values()) or top >= 0.6 or units_strong
+    elif (markers_unknown or uncorroborated or any(len(h) == 2 for h in consts.values()) or top >= 0.6 or units_strong
           or layers >= 2):
         grade = "strong"
     else:
         grade = "moderate"
-    return {"grade": grade, "markers": markers_known, "unknown_markers": markers_unknown,
+    return {"grade": grade, "markers": corroborated, "uncorroborated_markers": uncorroborated,
+            "unknown_markers": markers_unknown,
             "structural": struct[:3], "canary_constants": consts, "canary_behavior": behavior}
 
 
@@ -1542,10 +1696,21 @@ def scan_tree(target: Path, data: dict, min_score: float) -> list[dict]:
     return sorted(out, key=lambda r: GRADES.index(r["grade"]))
 
 
+def _form_note(b: dict) -> str:
+    """How the copy was called, when it isn't f(key, MOD)."""
+    if b.get("form") == "one":
+        return " called with one argument" + (f", bucket count {b['modulus']} built in" if b.get("modulus") else ", raw hash")
+    if b.get("modulus") not in (None, MOD):
+        return f" with bucket count {b['modulus']}"
+    return ""
+
+
 def describe(r: dict) -> list[str]:
     ev = [f"marker of `{m}`" for m in r["markers"]]
+    ev += [f"marker of `{m}`, but none of its code" for m in r.get("uncorroborated_markers", [])]
     ev += [f"project tag with unknown suffix `{m}`" for m in r["unknown_markers"]]
-    ev += [f"canary `{b['canary']}` behavior {b['matched']}/{b['total']} via `{b['function']}()`" for b in r["canary_behavior"]]
+    ev += [f"canary `{b['canary']}` behavior {b['matched']}/{b['total']} via `{b['function']}()`{_form_note(b)}"
+           for b in r["canary_behavior"]]
     ev += [f"canary `{n}` constants: {', '.join(h)}" for n, h in r["canary_constants"].items()]
     for s in r["structural"]:
         if s["score"] >= 0.35:
@@ -2037,7 +2202,7 @@ def hunt_forks(data: dict, token: str, max_forks: int, min_score: float, log: li
             except Exception:
                 continue
             r = scan_file(text, Path(rel).suffix.lower(), data, min_score)
-            if r and not r["markers"] and rel in marked:
+            if r and not r["markers"] and not r.get("uncorroborated_markers") and rel in marked:
                 stripped.append(rel)
                 r.update(suspect=f"https://github.com/{full}/blob/{branch}/{rel}", repo=full,
                          repo_meta={"created_at": fk.get("created_at"), "fork": True,
