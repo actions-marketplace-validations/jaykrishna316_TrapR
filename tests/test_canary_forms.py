@@ -124,10 +124,16 @@ def main() -> int:
         print("  skip JS (no JS function extraction available)")
 
     print("TypeScript (Node strips the types; no compiler, no tree-sitter needed)")
+    strips = bool(ts.shutil.which("node")) and ts.subprocess.run(
+        ["node", "-e", "process.exit(typeof require('node:module').stripTypeScriptTypes === 'function' ? 0 : 1)"],
+        capture_output=True).returncode == 0
+    if not strips:
+        print("  skip TypeScript (needs Node 22.6 or later)")
     ts_code = ts.canary_render("ts", "slotFor", c)
     ts_copy = ts_code.replace("slotFor", "pickShard").replace("export ", "")
     g, r = grade(ts_copy, ".ts", data)
-    check("renamed TS copy of a canary: definitive by behavior", g == "definitive", f"got {g}")
+    if strips:
+        check("renamed TS copy of a canary: definitive by behavior", g == "definitive", f"got {g}")
     ts_one = f'''export const bucket = (id: string): number => {{
   let x: number = {c["seed"]};
   for (const b of new TextEncoder().encode(id)) {{
@@ -139,7 +145,8 @@ def main() -> int:
 }};
 '''
     g, r = grade(ts_one, ".ts", data)
-    check("TS arrow function, one argument, % 100 built in: definitive", g == "definitive", f"got {g}")
+    if strips:
+        check("TS arrow function, one argument, % 100 built in: definitive", g == "definitive", f"got {g}")
 
     print("the JS/TS extractor without tree-sitter keeps only what is safe to run")
     evil = ('function f(a = require("fs").rmSync("/")) { return 1 }\n'

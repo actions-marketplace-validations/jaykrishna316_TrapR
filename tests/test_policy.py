@@ -27,6 +27,12 @@ sys.path.insert(0, str(HERE / "tests"))
 import benchmark as bm  # noqa: E402
 import trapr as ts  # noqa: E402
 
+try:
+    import tomllib  # noqa: F401
+    HAS_TOML = True
+except ImportError:      # Python 3.10
+    HAS_TOML = False
+
 
 def exits(fn) -> bool:
     try:
@@ -48,22 +54,28 @@ def main() -> int:
     half = "\n".join(lines[: len(lines) // 2]) + "\n"
 
     # ---- loading and checking
-    bad = tmp / "bad.toml"
-    bad.write_text('[hunt]\nexclude_owner = ["x"]\n')
+    bad = tmp / "bad.json"
+    bad.write_text(json.dumps({"hunt": {"exclude_owner": ["x"]}}))
     out.append(("an unknown key stops the run", exits(lambda: ts.load_policy(bad))))
-    bad.write_text('[thresholds]\nmoderate = 3\n')
+    bad.write_text(json.dumps({"thresholds": {"moderate": 3}}))
     out.append(("an out-of-range threshold stops the run", exits(lambda: ts.load_policy(bad))))
-    bad.write_text('[thresholds]\nmoderate = 0.7\nstrong = 0.5\n')
+    bad.write_text(json.dumps({"thresholds": {"moderate": 0.7, "strong": 0.5}}))
     out.append(("strong below moderate stops the run", exits(lambda: ts.load_policy(bad))))
     out.append(("no policy file: defaults", ts.find_policy(vault) is None and ts.load_policy(None) == {}))
     (tmp / "trapr.json").write_text(json.dumps({"skip_paths": ["docs/*"]}))
     p = ts.find_policy(vault)
     out.append(("trapr.json beside the vault is found", p is not None and p.name == "trapr.json"
                 and ts.load_policy(p)["skip_paths"] == ["docs/*"]))
-    (tmp / "trapr.toml").write_text('[hunt]\nsources = ["pypi"]\n\n[thresholds]\nstrong = 0.9\n')
-    p = ts.find_policy(vault)
-    pol = ts.load_policy(p)
-    out.append(("trapr.toml wins over trapr.json, [hunt] keys read", p.name == "trapr.toml" and pol["sources"] == ["pypi"]))
+    if HAS_TOML:
+        (tmp / "trapr.toml").write_text('[hunt]\nsources = ["pypi"]\n\n[thresholds]\nstrong = 0.9\n')
+        p = ts.find_policy(vault)
+        pol = ts.load_policy(p)
+        out.append(("trapr.toml wins over trapr.json, [hunt] keys read", p.name == "trapr.toml" and pol["sources"] == ["pypi"]))
+    else:
+        (tmp / "trapr.toml").write_text('[hunt]\nsources = ["pypi"]\n')
+        out.append(("Python 3.10: a trapr.toml stops the run with a hint", exits(lambda: ts.load_policy(ts.find_policy(vault)))))
+        (tmp / "trapr.toml").unlink()
+        p = ts.find_policy(vault)
 
     # ---- thresholds
     base = ts.scan_file(half, ".py", data)
@@ -114,7 +126,7 @@ def main() -> int:
                 and ts.repo_verdicts([dict(r) for r in rs], 3)[0]["grade"] == "strong"))
 
     # ---- plugin sources
-    (tmp / "trapr.toml").unlink()
+    (tmp / "trapr.toml").unlink(missing_ok=True)
     (tmp / "trapr.json").unlink()
     plug = tmp / "plug.py"
     (tmp / "copied.py").write_text(copy)
@@ -165,7 +177,7 @@ def main() -> int:
     real = ts.fetch
     ts.fetch = fake_fetch
     try:
-        (tmp / "trapr.toml").write_text('[hunt]\nsources = ["crates"]\n')
+        (tmp / "trapr.json").write_text(json.dumps({"hunt": {"sources": ["crates"]}}))
         sm, rep = hunt(sources=None, source_plugin=[])
     finally:
         ts.fetch = real

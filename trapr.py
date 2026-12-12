@@ -51,7 +51,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "1.0.0"
 
 try:
     from tree_sitter_language_pack import get_parser as _ts_parser

@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.0.0 (unreleased)
+
+The nine changes from the November review, for accuracy, workflow and adaptability.
+
+**Accuracy**
+- **Canaries are caught however a copy calls them.** Every candidate function is also called with common bucket counts
+  (100, 1000, 10, 16, 256, 2^16, 2^31, 2^32) and with one argument (a wrapper with the modulus built in, or the raw
+  hash), against 12 probes: the vault's 6 and 6 derived from them. The original form still needs 4 of 6; any other
+  form needs all 12 and at least 40 bits of output, so a coincidence stays out of reach. Each function has its own
+  2-second budget.
+- **Suspect repos are graded as a whole.** `hunt` scans the rest of a repo that a search hit lands in (`--expand-repos`,
+  `--expand-files`) and grades the repo: a definitive file, 5 or more of your files matched, or a canary's constants in
+  one file with your structure in another make the repo a strong suspect, and its moderate files are raised to strong
+  with the reason. `verify` on a folder does the same. Reports have a repositories table.
+- **Grades need corroboration.** A marker is definitive only with some of its file's code, a canary, or when its file
+  is too small to compare; a marker alone (quoted in an issue, left on a rewritten file) is strong. Small originals
+  (under 40 fingerprints) need the token and AST layers to agree, and fingerprints shared by 4 or more of your own
+  files (license headers, import blocks) don't count. This cleared the benchmark's only false positives on small
+  originals (2 of 451).
+
+**Workflow**
+- **Findings ledger.** `hunt --ledger trapr-findings.json` records every suspect repo, its grade and triage state, and
+  reports only repos that are new or have stronger evidence. `trapr triage owner/repo credited|allowed|dismissed|known`
+  records a decision; `trapr alerts` writes one issue body per new suspect. The hunt action now opens **one issue per
+  new suspect repo**, reads the `trapr:credited`, `trapr:allowed` and `trapr:dismissed` labels (or a closed issue) back
+  into the ledger, and commits the ledger to the vaults repo. New inputs: `ledger`, `commit-ledger`; new output `new`.
+- **Fork pull requests no longer dead-end at the gate.** The gate can't mark a fork's branch, so it warns on the pull
+  request and doesn't fail it; mark those files with `trapr mark` before merging.
+- **Pinned gate and sync actions.** `gate/action.yml` and `sync/action.yml` are composite actions; `trapr
+  gate-workflow` now emits `uses: jaykrishna316/TrapR/gate@v1.0.0` (`--inline` for the old self-contained workflow,
+  `--action-ref` to pin another). The vaults-repo example calls the sync action, so there's no script to copy.
+  `trapr_sync.py` moved to `sync/`. New `trapr gate-check` lists unmarked files with no secret needed.
+- **`trapr doctor`** checks the whole setup and changes nothing: the vault and its key, the gate workflow and its
+  version, whether trapr-gate is a required check, that the vaults repo is private, and when the last sync and hunt
+  ran. GitHub annotations and a step summary in workflows; `--strict` fails on warnings.
+- The example workflows accept one `TRAPR_TOKEN` secret for search and sync (the old names still work). The gate's
+  dispatch token stays separate, because it lives in public repos and needs only Actions access.
+
+**Adaptability**
+- **The key can live apart from the vault.** `protect --split-key` or `trapr split-vault` writes it to
+  `<vault>.trapr-key` (mode 600). Commands find it there, or in `--key`, `TRAPR_KEY` or `TRAPR_KEY_FILE`, and check
+  it against the vault. Hunting and verifying need no key; the sync action takes it as a secret.
+- **TypeScript canaries are checked** (Node 22.6+ strips the types; no compiler), and JavaScript canaries are checked
+  without tree-sitter, from top-level functions and arrow functions only. JavaScript and TypeScript run under Node's
+  permission model where available. The benchmark adds npm's own JavaScript (8 originals, 109 unrelated files) and
+  8 small Python modules against all 451 others: no false positives. Go, Java, Rust and C# canaries are still caught by
+  their constants only; running them safely needs a sandboxed toolchain per language, which is left for later.
+- **Pluggable sources.** Hunt sources live in a registry; a plugin file adds one with `trapr.register_source(name, fn)`
+  (`--source-plugin FILE`). A source that fails is reported and the others still run. New built-in source: `crates`
+  (crates.io), not searched by default.
+- **Per-project policy.** An optional `trapr.toml` (or `trapr.json`) beside the vault sets the sources, owners and
+  repos to leave out, paths to skip, the grade thresholds, and a stoplist folder of other people's code whose common
+  fingerprints don't count. It is checked strictly: an unknown key or an out-of-range threshold stops the run.
+  Example: `examples/trapr.toml`. The hunt action's `sources` input now defaults to empty, meaning the policy's.
+- New test suites: `test_canary_forms.py` (20), `test_grades.py` (9), `test_hunt.py` (16), `test_workflow.py` (23),
+  `test_policy.py` (23), all in CI and the release workflow.
+
 ## 0.7.0 (2026-11-25)
 
 - **MCP server:** `trapr mcp` serves TrapR to AI agents (Claude Code, Claude Desktop, Cursor and others) over the
