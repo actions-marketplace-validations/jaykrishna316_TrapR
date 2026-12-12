@@ -12,6 +12,10 @@ github.com/jaykrishna316/TrapR"*. Follow these steps exactly.
 **vault** file *outside* the repository. The vault holds a secret key and must never be committed,
 printed in full, or uploaded anywhere.
 
+> **No download needed:** if the user has (or wants) a private vaults repo on GitHub, the simplest route is the
+> TrapR protect action. Add `examples/vaults-repo/.github/workflows/trapr-protect.yml` to their private vaults repo
+> and have them run it from the Actions tab. The steps below are the local route.
+
 ## Step 1: Confirm three things with the user (one short question)
 
 1. **The repo to protect.** Default: the current working directory. It must be a git repo with a clean

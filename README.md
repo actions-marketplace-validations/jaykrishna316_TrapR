@@ -17,7 +17,8 @@ Mapmakers used to draw fake "trap streets", roads that don't exist, to prove whe
 
 > **New in 2.0.0:** ModelScope tests whether AI models can reproduce your code, with five probe strategies,
 > decoy-canary controls, Levels 0 to 3 and a hash-chained experiment log; every finding states how sure it is
-> (definitive, strong or lead); `trapr graph` maps where your code went; `trapr exposure` tracks model results over time.
+> (definitive, strong or lead); `trapr graph` maps where your code went; `trapr exposure` tracks model results over time;
+> and the protect action protects a repo from your private vaults repo with nothing to download.
 >
 > **New in 1.0.0:** canaries are caught however a copy calls them, suspect repos are graded as a whole, the weekly
 > hunt keeps a findings ledger and opens one issue per new suspect, the merge gate and sync are pinned actions,
@@ -29,6 +30,26 @@ Mapmakers used to draw fake "trap streets", roads that don't exist, to prove whe
 ## Protect your repo in one minute
 
 Pick whichever way suits you. The tool always runs from **outside** your repo, so nothing of it stays behind.
+
+**0. From your private vaults repo, with nothing to download**
+
+Run the **TrapR protect** action from a private repo you own. It makes the secret key on GitHub's runner, commits
+the vault to your private repo, and opens a pull request with the markers and canaries on the repo you protect.
+TrapR never sees or stores your key.
+
+```yaml
+- uses: actions/checkout@v7
+- uses: jaykrishna316/TrapR/protect@v2.0.0
+  with:
+    repo: you/your-project
+    license: MIT
+    copyright-owner: "Your Name"
+    push-token: ${{ secrets.TRAPR_PUSH_TOKEN }}   # fine-grained: Contents + Pull requests, read and write
+```
+
+Copy [`examples/vaults-repo/.github/workflows/trapr-protect.yml`](examples/vaults-repo/.github/workflows/trapr-protect.yml)
+into your private vaults repo and run it from the Actions tab, once per project. The action refuses to run in a public
+repo, and refuses a repo that's already protected.
 
 **1. Ask your AI coding agent** (Claude Code, Codex, Cursor, Devin…)
 > Set up TrapR on this repo using github.com/jaykrishna316/TrapR

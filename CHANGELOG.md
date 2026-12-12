@@ -40,6 +40,15 @@ ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenanc
   exposure, latest result, trend, how many repeated experiments gave the same result, control results, evidence hashes
   and the command to reproduce it.
 
+**Protect action**
+- **`uses: jaykrishna316/TrapR/protect@v2.0.0`** protects a repository from your own private vaults repo with nothing
+  to download: the action makes the key on GitHub's runner, commits the vault to your private repo first, then opens a
+  pull request with markers and canaries on the protected repo. It refuses to run in a public repo, refuses a repo that
+  already carries markers or already has a vault, never prints the key, and checks that no vault file ended up in the
+  protected repo before pushing.
+- Example workflow: `examples/vaults-repo/.github/workflows/trapr-protect.yml`.
+- New test suite: `tests/test_protect.py` (15 checks against local bare repos), in CI and the release workflow.
+
 **Safety**
 - The Python harness now refuses file access, new processes and threads, sockets, native code and new imports with an
   audit hook and resource limits, on top of the existing isolation. Suspect code that tries any of these fails instead.
