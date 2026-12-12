@@ -1824,7 +1824,11 @@ def file_common(data: dict) -> dict[str, set[int]]:
     return data["_fcommon"]
 
 
-def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict | None:
+def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -> dict | None:
+    thr = thresholds(data)
+    min_shared = thr["min_shared"]
+    if min_score is None:
+        min_score = thr["moderate"]
     known = {f["ftag"]: rel for rel, f in data["files"].items()}
     markers_known, markers_unknown = [], []
     for m in re.finditer(rf"\b{data['ptag']}-([0-9a-f]{{8}})\b", text):
@@ -1854,7 +1858,7 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
             small = small or len(orig) < SMALL_FP
             shared = len(orig & fps[layer])
             shared_by[rel] = max(shared_by.get(rel, 0), shared)
-            if shared >= MIN_SHARED:        # evidence floor: a few boilerplate lines aren't a copy
+            if shared >= min_shared:        # evidence floor: a few boilerplate lines aren't a copy
                 row[layer] = round(shared / len(orig), 3)
                 row["shared"] = max(row["shared"], shared)
         # A small original (a constants table, a short helper module) shares its few fingerprints with much
@@ -1885,17 +1889,17 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
     unit_hit = {r["original"] for r in struct if r["units"]}
     corroborated = [m for m in markers_known
                     if m not in shared_by and not data["files"].get(m, {}).get("units")   # too small to compare
-                    or shared_by.get(m, 0) >= MIN_SHARED or m in unit_hit or full]
+                    or shared_by.get(m, 0) >= min_shared or m in unit_hit or full]
     uncorroborated = [m for m in markers_known if m not in corroborated]
     top = struct[0]["score"] if struct else 0
-    units_strong = any(r["unit_mass"] >= UNIT_STRONG and r["units"] >= 2 for r in struct)
+    units_strong = any(r["unit_mass"] >= thr["unit_strong"] and r["units"] >= 2 for r in struct)
     # Moderate evidence from two different layers (whole-file shape, copied functions, a canary constant) counts as
     # strong. Each layer alone flagged none of 4,700+ unrelated real files (tests/benchmark.py and the calibration
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
-    layers = sum([top >= 0.35, any(r["unit_mass"] >= UNIT_MODERATE for r in struct), bool(consts)])
+    layers = sum([top >= thr["moderate"], any(r["unit_mass"] >= UNIT_MODERATE for r in struct), bool(consts)])
     if corroborated or full:
         grade = "definitive"
-    elif (markers_unknown or uncorroborated or any(len(h) == 2 for h in consts.values()) or top >= 0.6 or units_strong
+    elif (markers_unknown or uncorroborated or any(len(h) == 2 for h in consts.values()) or top >= thr["strong"] or units_strong
           or layers >= 2):
         grade = "strong"
     else:
@@ -1905,10 +1909,12 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
             "structural": struct[:3], "canary_constants": consts, "canary_behavior": behavior}
 
 
-def scan_tree(target: Path, data: dict, min_score: float) -> list[dict]:
+def scan_tree(target: Path, data: dict, min_score: float | None = None) -> list[dict]:
     files = [target] if target.is_file() else list(source_files(target))
     out = []
     for p in files:
+        if not target.is_file() and policy_skips(data, p.relative_to(target).as_posix()):
+            continue
         r = scan_file(read(p), p.suffix.lower(), data, min_score)
         if r:
             r["suspect"] = str(p)
@@ -2185,6 +2191,9 @@ def resolve_target(t: str, tmp: Path) -> Path:
 def cmd_verify(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
+    pol = load_policy(find_policy(vault, getattr(args, "policy", None)))
+    if pol:
+        apply_policy(data, pol)
     t = args.target
     tmp = Path(tempfile.mkdtemp(prefix="trapr-"))
     try:
@@ -2198,7 +2207,7 @@ def cmd_verify(args):
         if not target.is_file() and findings:
             for r in findings:
                 r["repo"] = t
-            verdicts = repo_verdicts(findings)
+            verdicts = repo_verdicts(findings, thresholds(data)["repo_spread"])
         print_findings(findings)
         print_repos(verdicts)
         if findings:
@@ -2456,7 +2465,7 @@ EXPAND_FILES = 80      # source files fetched from one suspect repo when expandi
 EXPAND_MAX_BYTES = 400_000
 
 
-def repo_verdicts(findings: list[dict]) -> list[dict]:
+def repo_verdicts(findings: list[dict], spread: int | None = None) -> list[dict]:
     """Grade each suspect repo as a whole. A copier who spreads your code over many files, or keeps a canary's
     constants in one file and your structure in others, leaves weak evidence per file and strong evidence per repo.
     Moderate files in a strong repo are raised to strong, with the reason."""
@@ -2472,7 +2481,7 @@ def repo_verdicts(findings: list[dict]) -> list[dict]:
         grade, why = min((r["grade"] for r in rs), key=GRADES.index), []
         if grade == "definitive":
             why.append("a file in it is a definitive match")
-        if len(originals) >= REPO_SPREAD:
+        if len(originals) >= (spread or REPO_SPREAD):
             why.append(f"{len(originals)} of your files matched across its files")
         if consts and structural and any(not r["canary_constants"] and r["structural"] for r in rs):
             why.append("a canary's constants in one file and your structure in another")
@@ -2609,35 +2618,280 @@ def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
 
 HUNT_SOURCES = ("code", "forks", "pypi", "npm")
 
+# ============================================================================ policy
+# An optional trapr.toml (or trapr.json on Python 3.10, which has no tomllib) beside the vault, or --policy PATH.
+# It tunes a hunt for one project: whose repos are fine, which paths to ignore, which sources to search and how
+# much evidence each grade needs. Every key is optional; the defaults are the calibrated ones (tests/benchmark.py).
+POLICY_NAMES = ("trapr.toml", "trapr.json")
+DEFAULT_THRESHOLDS = {"moderate": 0.35, "strong": 0.6, "min_shared": 10, "unit_strong": 40, "repo_spread": 5}
+POLICY_KEYS = {"sources", "plugins", "exclude_owners", "allow_repos", "skip_paths", "thresholds", "stoplist"}
+
+
+def find_policy(vault: Path, explicit: str | None = None) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            sys.exit(f"Policy file not found: {p}")
+        return p.resolve()
+    for name in POLICY_NAMES:
+        p = vault.parent / name
+        if p.is_file():
+            return p.resolve()
+    return None
+
+
+def load_policy(path: Path | None) -> dict:
+    """Read and check a policy file. Unknown keys and out-of-range thresholds stop the run, so a typo
+    doesn't silently loosen a hunt."""
+    if not path:
+        return {}
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".toml":
+        try:
+            import tomllib
+        except ImportError:
+            sys.exit(f"{path.name}: Python {sys.version_info.major}.{sys.version_info.minor} can't read TOML; "
+                     "use Python 3.11+ or write the same keys as trapr.json")
+        raw = tomllib.loads(text)
+    else:
+        raw = json.loads(text)
+    pol = dict(raw.get("hunt", {}), **{k: v for k, v in raw.items() if k != "hunt"})
+    bad = sorted(set(pol) - POLICY_KEYS)
+    if bad:
+        sys.exit(f"{path.name}: unknown key(s) {', '.join(bad)}. Known: {', '.join(sorted(POLICY_KEYS))}")
+    thr = pol.get("thresholds", {})
+    bad = sorted(set(thr) - set(DEFAULT_THRESHOLDS))
+    if bad:
+        sys.exit(f"{path.name}: unknown threshold(s) {', '.join(bad)}. Known: {', '.join(DEFAULT_THRESHOLDS)}")
+    for k, v in thr.items():
+        ok = (0 < v <= 1) if k in ("moderate", "strong") else (isinstance(v, int) and v >= 1)
+        if not ok:
+            sys.exit(f"{path.name}: threshold {k} = {v!r} is out of range")
+    if thr.get("strong", 1) < thr.get("moderate", 0):
+        sys.exit(f"{path.name}: thresholds.strong must be at least thresholds.moderate")
+    for k in ("sources", "plugins", "exclude_owners", "allow_repos", "skip_paths"):
+        if k in pol and not (isinstance(pol[k], list) and all(isinstance(x, str) for x in pol[k])):
+            sys.exit(f"{path.name}: {k} must be a list of strings")
+    pol["_dir"] = str(path.parent)
+    pol["_path"] = str(path)
+    return pol
+
+
+def apply_policy(data: dict, pol: dict) -> dict:
+    """Attach a policy to a loaded vault (in memory only: nothing is written back)."""
+    data["_policy"] = pol
+    data["_thr"] = dict(DEFAULT_THRESHOLDS, **pol.get("thresholds", {}))
+    stop = pol.get("stoplist")
+    if stop:
+        data["_stop"] = build_stoplist(data, [Path(pol["_dir"], d).expanduser() for d in stop.get("dirs", [])],
+                                       stop.get("max_files", 5000))
+        data.pop("_fcommon", None)
+    return data
+
+
+def thresholds(data: dict) -> dict:
+    return data.get("_thr") or DEFAULT_THRESHOLDS
+
+
+def build_stoplist(data: dict, dirs: list[Path], max_files: int = 5000) -> dict[str, list[int]]:
+    """Fingerprints of your files that also turn up in a background corpus (other people's code in the same
+    language and framework). Code that common says nothing about who copied whom, so scans ignore it."""
+    own = {layer: {fp for f in data["files"].values() for fp in f[layer]} for layer in ("tok", "ast")}
+    hits = {"tok": set(), "ast": set()}
+    n = 0
+    for d in dirs:
+        if not d.is_dir():
+            sys.exit(f"Stoplist folder not found: {d}")
+        for p in source_files(d):
+            if n >= max_files:
+                break
+            n += 1
+            fps = fingerprints(read(p), p.suffix.lower())
+            for layer in hits:
+                hits[layer] |= own[layer] & fps[layer]
+    return {layer: sorted(v) for layer, v in hits.items()}
+
+
+def policy_skips(data: dict, path: str) -> bool:
+    import fnmatch
+    pats = data.get("_policy", {}).get("skip_paths", [])
+    return any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(path, "*/" + pat) for pat in pats)
+
+
+def policy_allows_repo(data: dict, repo: str) -> str | None:
+    """Why a repo is fine by the policy (an owner you trust, or a dependent you've allowed), or None."""
+    pol = data.get("_policy", {})
+    if not repo or "/" not in repo or ":" in repo.split("/")[0]:
+        return None
+    owner = repo.split("/")[0].lower()
+    if owner in {o.lower() for o in pol.get("exclude_owners", [])}:
+        return f"owner {owner} is excluded"
+    if repo.lower() in {r.lower() for r in pol.get("allow_repos", [])}:
+        return "allowed dependent"
+    return None
+
+
+def filter_by_policy(data: dict, findings: list[dict], log: list) -> list[dict]:
+    kept, dropped = [], Counter()
+    for r in findings:
+        why = policy_allows_repo(data, r.get("repo", ""))
+        rel = r["suspect"].split("/blob/", 1)[-1].split("/", 1)[-1] if "/blob/" in r["suspect"] else r["suspect"].split(": ", 1)[-1]
+        if why or policy_skips(data, rel):
+            dropped[r.get("repo") or r["suspect"]] += 1
+        else:
+            kept.append(r)
+    if dropped:
+        log.append(f"| Policy | {sum(dropped.values())} finding(s) left out by {Path(data['_policy']['_path']).name}: "
+                   f"{', '.join(f'{k} ({n})' for k, n in sorted(dropped.items()))} |")
+    return kept
+
+
+# ============================================================================ sources
+# A source turns a vault into findings. The built-ins are below; a plugin file adds more by calling
+# trapr.register_source(name, fn) at import. fn(data, token, args, log) returns a list of findings, or
+# (findings, extra) where extra is ("leads" | "forks", rows) for the report. Findings come from scan_file
+# or scan_package, with "suspect" and "repo" set, so the grading, ledger and alerts treat them all alike.
+SOURCES: dict[str, dict] = {}
+
+
+def register_source(name: str, fn, *, label: str | None = None, github: bool = False, default: bool = False,
+                    icon: str = "🔌") -> None:
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,30}", name):
+        raise ValueError(f"source name {name!r}: use lowercase letters, digits, - or _")
+    SOURCES[name] = {"fn": fn, "label": label or name, "github": github, "default": default, "icon": icon}
+
+
+def load_source_plugins(paths: list[str], base: Path | None = None) -> list[str]:
+    """Import plugin files (your own code, run with your permissions, like any script you run)."""
+    import importlib.util
+    sys.modules.setdefault("trapr", sys.modules[__name__])
+    before, loaded = set(SOURCES), []
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and base:
+            p = base / p
+        if not p.is_file():
+            sys.exit(f"Source plugin not found: {p}")
+        spec = importlib.util.spec_from_file_location(f"trapr_plugin_{p.stem}", p)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as e:
+            sys.exit(f"Source plugin {p.name} failed to load: {type(e).__name__}: {e}")
+        loaded.append(p.name)
+    added = sorted(set(SOURCES) - before)
+    if paths and not added:
+        print(f"⚠️  {', '.join(loaded)} registered no source (call trapr.register_source(name, fn))")
+    return added
+
+
+def default_sources() -> list[str]:
+    return [n for n, s in SOURCES.items() if s["default"]]
+
+
+def _src_code(data, token, args, log):
+    f, leads = hunt_code(data, token, args, log)
+    return f, ("leads", leads)
+
+
+def _src_forks(data, token, args, log):
+    f, rows = hunt_forks(data, token, args.max_forks, args.min_score, log)
+    return f, ("forks", rows)
+
+
+def hunt_crates(data: dict, max_packages: int, min_score: float, log: list) -> list[dict]:
+    """crates.io: search for crates named like your project and scan their published source."""
+    terms, own = registry_terms(data), set(data.get("own_packages", []))
+    cands = []
+    for t in terms:
+        try:
+            res = fetch_json(f"https://crates.io/api/v1/crates?per_page=20&q={urllib.parse.quote(t)}")
+        except Exception as e:
+            log.append(f"| crates.io | search failed for `{t}`: {e} |")
+            continue
+        for c in res.get("crates", []):
+            n = c.get("name", "")
+            if n and _norm_pkg(n) not in own and n not in [x["name"] for x in cands]:
+                cands.append(c)
+    cands = cands[:max_packages]
+    log.append(f"| crates.io | {len(cands)} candidates for {', '.join(terms)}: "
+               f"{', '.join(c['name'] for c in cands) or 'none'} |")
+    findings = []
+    for c in cands:
+        name, ver = c["name"], c.get("max_stable_version") or c.get("max_version") or c.get("newest_version")
+        if not ver or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or not re.fullmatch(r"[\w.+-]+", ver):
+            continue
+        label = f"crates:{name}@{ver}"
+        found = scan_package(data, label, f"https://crates.io/api/v1/crates/{name}/{ver}/download",
+                             "pkg.crate.tar.gz", min_score)
+        for r in found:
+            r["repo_meta"] = {"created_at": c.get("created_at"), "fork": False, "stars": "n/a"}
+        print(f"  {'•' if found else '·'} [crates    ] {name:40} {len(found)} file(s) flagged")
+        findings += found
+    return findings
+
+
+def _register_builtin_sources():
+    register_source("code", _src_code, label="GitHub code search", github=True, default=True, icon="🔎")
+    register_source("forks", _src_forks, label="Fork network", github=True, default=True, icon="🍴")
+    register_source("pypi", lambda d, t, a, log: hunt_pypi(d, a.max_packages, a.min_score, log),
+                    label="PyPI", default=True, icon="📦")
+    register_source("npm", lambda d, t, a, log: hunt_npm(d, a.max_packages, a.min_score, log),
+                    label="npm", default=True, icon="📦")
+    register_source("crates", lambda d, t, a, log: hunt_crates(d, a.max_packages, a.min_score, log),
+                    label="crates.io", icon="📦")
+
+
+
+_register_builtin_sources()
+
 
 def cmd_hunt(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
-    sources = [s.strip() for s in args.sources.split(",") if s.strip()]
-    bad = [s for s in sources if s not in HUNT_SOURCES]
+    pol = load_policy(find_policy(vault, getattr(args, "policy", None)))
+    if pol:
+        apply_policy(data, pol)
+        print(f"📋 Policy: {Path(pol['_path']).name}")
+    load_source_plugins(pol.get("plugins", []), Path(pol["_dir"]) if pol else None)
+    load_source_plugins(getattr(args, "source_plugin", None) or [])
+    if args.min_score is None:
+        args.min_score = thresholds(data)["moderate"]
+    if args.sources:
+        sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    else:
+        sources = pol.get("sources") or default_sources()
+    bad = [s for s in sources if s not in SOURCES]
     if bad:
-        sys.exit(f"Unknown source(s): {', '.join(bad)}. Choose from {', '.join(HUNT_SOURCES)}.")
+        sys.exit(f"Unknown source(s): {', '.join(bad)}. Choose from {', '.join(SOURCES)}.")
     token = github_token()
-    if not token and any(s in sources for s in ("code", "forks")):
-        print("⚠️  No GitHub token (set GITHUB_TOKEN or run `gh auth login`): skipping code search and forks.\n"
+    if not token and any(SOURCES[s]["github"] for s in sources):
+        print("⚠️  No GitHub token (set GITHUB_TOKEN or run `gh auth login`): skipping the GitHub sources.\n"
               "   No token at all? Open the vault in an AI agent and follow its playbook.\n")
-        sources = [s for s in sources if s not in ("code", "forks")]
+        sources = [s for s in sources if not SOURCES[s]["github"]]
     findings, leads, fork_rows, log = [], [], [], []
-    if "code" in sources:
-        print("🔎 GitHub code search")
-        f, leads = hunt_code(data, token, args, log)
-        findings += f
-    if "forks" in sources:
-        print("\n🍴 Fork network")
-        f, fork_rows = hunt_forks(data, token, args.max_forks, args.min_score, log)
-        findings += f
-    if "pypi" in sources:
-        print("\n📦 PyPI")
-        findings += hunt_pypi(data, args.max_packages, args.min_score, log)
-    if "npm" in sources:
-        print("\n📦 npm")
-        findings += hunt_npm(data, args.max_packages, args.min_score, log)
-    verdicts = repo_verdicts(findings)
+    for i, name in enumerate(sources):
+        src = SOURCES[name]
+        print(f"{chr(10) if i else ''}{src['icon']} {src['label']}")
+        try:
+            out = src["fn"](data, token, args, log)
+        except Exception as e:     # one broken source (a plugin, an outage) shouldn't lose the others
+            log.append(f"| {src['label']} | failed: {type(e).__name__}: {e} |")
+            print(f"  ⚠️  {src['label']} failed: {e}")
+            continue
+        extra = None
+        if isinstance(out, tuple):
+            out, extra = out
+        for r in out:
+            r.setdefault("source", name)
+        findings += out
+        if extra and extra[0] == "leads":
+            leads += extra[1]
+        elif extra and extra[0] == "forks":
+            fork_rows += extra[1]
+    if pol:
+        findings = filter_by_policy(data, findings, log)
+    verdicts = repo_verdicts(findings, thresholds(data)["repo_spread"])
     findings.sort(key=lambda r: GRADES.index(r["grade"]))
     print_findings(findings)
     print_repos(verdicts)
@@ -3570,7 +3824,8 @@ def main():
     p.set_defaults(fn=cmd_verify)
     p.add_argument("--vault", required=True)
     p.add_argument("target")
-    p.add_argument("--min-score", type=float, default=0.35)
+    p.add_argument("--policy", help="policy file (default: trapr.toml or trapr.json beside the vault)")
+    p.add_argument("--min-score", type=float, help="lowest structural score reported (default 0.35, or the policy's)")
     p.add_argument("--report")
 
     p = sub.add_parser("mcp", help="serve verify, similarity and quick hunts to AI agents over MCP (stdio)")
@@ -3592,8 +3847,11 @@ def main():
     p = sub.add_parser("hunt", help="search GitHub code, forks, PyPI and npm, and verify every hit")
     p.set_defaults(fn=cmd_hunt)
     p.add_argument("--vault", required=True)
-    p.add_argument("--sources", default=",".join(HUNT_SOURCES),
-                   help="where to look, comma-separated: code,forks,pypi,npm (default: all)")
+    p.add_argument("--sources", help="where to look, comma-separated: code,forks,pypi,npm,crates or a plugin's "
+                   "(default: the policy's sources, else code,forks,pypi,npm)")
+    p.add_argument("--source-plugin", action="append", metavar="FILE",
+                   help="Python file that adds a source with trapr.register_source (repeatable)")
+    p.add_argument("--policy", help="policy file (default: trapr.toml or trapr.json beside the vault)")
     p.add_argument("--max-queries", type=int, default=40)
     p.add_argument("--max-forks", type=int, default=300)
     p.add_argument("--max-packages", type=int, default=15, help="per registry")
@@ -3603,7 +3861,7 @@ def main():
     p.add_argument("--expand-repos", type=int, default=10, help="suspect repos whose other files are scanned too")
     p.add_argument("--expand-files", type=int, default=EXPAND_FILES, help="files scanned per expanded repo")
     p.add_argument("--pause", type=float, default=7.0, help="seconds between searches (rate limit)")
-    p.add_argument("--min-score", type=float, default=0.35)
+    p.add_argument("--min-score", type=float, help="lowest structural score reported (default 0.35, or the policy's)")
     p.add_argument("--report")
 
     p = sub.add_parser("timestamp", help="anchor a secret-free commitment of the vault in Bitcoin (OpenTimestamps)")

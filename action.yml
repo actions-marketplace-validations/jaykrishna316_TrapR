@@ -13,8 +13,8 @@ inputs:
     description: "Token used for GitHub code search: a fine-grained PAT with public read access (code search needs a user token)."
     required: true
   sources:
-    description: "Where to look, comma-separated: code, forks, pypi, npm."
-    default: "code,forks,pypi,npm"
+    description: "Where to look, comma-separated: code, forks, pypi, npm, crates. Empty means each vault's trapr.toml sources, else code,forks,pypi,npm."
+    default: ""
   max-queries:
     description: "Maximum search queries per vault (code search allows about 10 per minute)."
     default: "40"
