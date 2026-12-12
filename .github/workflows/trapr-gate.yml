@@ -4,6 +4,8 @@
 # Optional secret TRAPR_DISPATCH_TOKEN: a fine-grained token on jaykrishna316/trapr-vaults with only
 # "Actions: Read and write". With it, a pull request with unmarked files asks the private sync to mark
 # them right away; without it, the scheduled sync does it. It cannot read the vaults repo's files.
+# Pull requests from forks pass with a warning: the sync can't push to a fork, so it marks those files
+# on the guarded branch after the merge.
 name: trapr-gate
 on:
   pull_request:
@@ -68,8 +70,12 @@ jobs:
           ref=$(gh api repos/jaykrishna316/trapr-vaults --jq .default_branch) || { echo "::warning::TRAPR_DISPATCH_TOKEN can't see jaykrishna316/trapr-vaults. Give it access to that repo with Actions: Read and write."; exit 1; }
           gh api -X POST repos/jaykrishna316/trapr-vaults/actions/workflows/trapr-sync.yml/dispatches -f ref="$ref" -f "inputs[repo]=${{ github.repository }}"
           echo "Asked jaykrishna316/trapr-vaults to sync this repo."
+      - name: Pull request from a fork
+        if: ${{ steps.check.outputs.missing != '0' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          echo "::warning::${{ steps.check.outputs.missing }} file(s) in this fork's pull request have no TrapR build reference. The sync can't push to a fork, so it marks them on the guarded branch after the merge. Passing."
       - name: Fail until every file is marked
-        if: ${{ always() && steps.check.outputs.missing != '0' }}
+        if: ${{ always() && steps.check.outputs.missing != '0' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
         run: |
           echo "::error::${{ steps.check.outputs.missing }} file(s) have no TrapR build reference yet. TrapR's sync adds them with a comment-only commit; this check re-runs on that push."
           exit 1

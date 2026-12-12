@@ -937,6 +937,62 @@ def ftag_of(secret: bytes, rel: str) -> str:
     return hmac.new(secret, b"file:" + rel.encode(), hashlib.sha256).hexdigest()[:8]
 
 
+# ---- the signing key, kept with the vault or apart from it
+# A vault made with `protect --split-key` (or split later with `trapr split-vault`) holds no key: hunting,
+# verifying, the MCP server and the agent playbook need only the evidence index. The key, needed to mark new
+# files, refresh and timestamp, lives in <name>.trapr-key, which can stay offline or in a CI secret.
+KEY_SUFFIX = ".trapr-key"
+
+
+def key_path_for(vault: Path) -> Path:
+    name = vault.name[: -len(".trapr-vault.md")] if vault.name.endswith(".trapr-vault.md") else vault.stem
+    return vault.with_name(name + KEY_SUFFIX)
+
+
+def key_sha256(secret: bytes) -> str:
+    return hashlib.sha256(secret).hexdigest()
+
+
+def write_key(path: Path, secret: bytes, name: str):
+    path.write_text(f"# TrapR signing key for {name}. Keep it private and offline; the vault doesn't need it to hunt.\n"
+                    f"# Anyone who has it can make markers that prove a file is yours.\n"
+                    f"{base64.b64encode(secret).decode()}\n")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def resolve_key(data: dict, vault: Path, key: str | None = None, required: bool = True) -> bytes | None:
+    """The vault's signing key: from the vault itself, --key, TRAPR_KEY (the key) or TRAPR_KEY_FILE, or the
+    <name>.trapr-key file beside the vault. Checked against the vault, so a wrong key can't mark files."""
+    if data.get("secret"):
+        return base64.b64decode(data["secret"])
+    cands = []
+    if key:
+        cands.append(("--key", Path(key).read_text() if Path(key).exists() else key))
+    if os.environ.get("TRAPR_KEY"):
+        cands.append(("TRAPR_KEY", os.environ["TRAPR_KEY"]))
+    if os.environ.get("TRAPR_KEY_FILE") and Path(os.environ["TRAPR_KEY_FILE"]).exists():
+        cands.append(("TRAPR_KEY_FILE", Path(os.environ["TRAPR_KEY_FILE"]).read_text()))
+    kp = key_path_for(vault)
+    if kp.exists():
+        cands.append((kp.name, kp.read_text()))
+    for where, text in cands:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        try:
+            secret = base64.b64decode(lines[0], validate=True) if lines else b""
+        except Exception:
+            secret = b""
+        if secret and ptag_of(secret) == data["ptag"] and key_sha256(secret) == data.get("key_sha256", key_sha256(secret)):
+            return secret
+    if required and cands:
+        sys.exit(f"No key given ({', '.join(w for w, _ in cands)}) belongs to this vault.")
+    if required:
+        sys.exit(f"This vault keeps its signing key apart. Put {kp.name} beside it, or pass --key, or set TRAPR_KEY.")
+    return None
+
+
 def pack(nums) -> str:
     out, prev = bytearray(), 0
     for n in sorted(nums):
@@ -1093,10 +1149,14 @@ def write_vault(path: Path, data: dict) -> None:
     created = data["created"][:10]
     repo = data.get("repo") or data["name"]
     repo_url = f"https://github.com/{data['repo']}" if data.get("repo") else "(original repository)"
-    L = [f"# 🔒 TrapR vault: {data['name']}", "",
-         "> **PRIVATE: do not commit this file to any public repository.** It holds the secret key that",
-         "> proves your markers and canaries are yours. Store it in a password manager, a private repo,",
-         "> or encrypted storage. Anyone who has it can identify (and strip) every trap in your code.", "",
+    warn = (["> **PRIVATE: do not commit this file to any public repository.** It holds the secret key that",
+             "> proves your markers and canaries are yours. Store it in a password manager, a private repo,",
+             "> or encrypted storage. Anyone who has it can identify (and strip) every trap in your code."]
+            if data.get("secret") else
+            ["> **PRIVATE: do not commit this file to any public repository.** It holds the evidence index (canary",
+             "> probes, marker table, fingerprints) but not the signing key, which is kept in "
+             f"`{key_path_for(path).name}`. Anyone who has this file can identify (and strip) every trap in your code."])
+    L = [f"# 🔒 TrapR vault: {data['name']}", "", *warn, "",
          "| | |", "|---|---|",
          f"| Repository | {repo} |", f"| Owners (excluded from results) | {', '.join(data['owners']) or '—'} |",
          f"| License | {data.get('license') or 'not set'} |", f"| Vault created | {data['created']} |",
@@ -1379,13 +1439,18 @@ def cmd_protect(args):
     if not args.no_timestamp:
         stamp_rec = stamp(data, vault.parent, name)
         data["timestamps"] = [stamp_rec]
+    if args.split_key:
+        data["key_sha256"] = key_sha256(secret)
+        data.pop("secret")
+        write_key(key_path_for(vault), secret, name)
     write_vault(vault, data)
     inside = root in vault.parents
     if inside:
         gi = root / ".gitignore"
         lines = read(gi).splitlines() if gi.exists() else []
-        if vault.name not in lines:
-            gi.write_text("\n".join(lines + [vault.name]) + "\n")
+        add = [x for x in (vault.name, key_path_for(vault).name if args.split_key else None) if x and x not in lines]
+        if add:
+            gi.write_text("\n".join(lines + add) + "\n")
 
     nfp = sum(len(f["tok"]) + len(f["ast"]) for f in data["files"].values())
     rm_step = (f"  2. Remove this tool from the repo before committing:   rm {me.relative_to(root)}\n"
@@ -1399,7 +1464,8 @@ def cmd_protect(args):
    • {len(data['files'])} file(s) fingerprinted       {nfp} fingerprints ({data['ast_engine']} AST)
    • {len(data['queries'])} search queries prepared
 
-🔒 Vault: {vault}
+🔒 Vault: {vault}{f"""
+🔑 Key:   {key_path_for(vault)}  (kept apart: hunting needs only the vault; marking and refresh need this too)""" if args.split_key else ""}
    {'⚠️  It is inside the repo, so it was added to .gitignore. Moving it out is safer.' if inside else 'Written OUTSIDE the repo, as it should be.'}""")
     if stamp_rec:
         print_stamp(stamp_rec)
@@ -1426,7 +1492,7 @@ def cmd_refresh(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
     root = Path(args.repo_dir).resolve()
-    secret = base64.b64decode(data["secret"])
+    secret = resolve_key(data, vault, getattr(args, "key", None))
     data["include_dirs"] = sorted({*data.get("include_dirs", []), *(args.include_dir or [])})
     files = repo_files(root, {Path(__file__).resolve(), vault}, tuple(data["include_dirs"]))
     added = 0
@@ -1453,7 +1519,7 @@ def cmd_mark(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
     root = Path(args.repo_dir).resolve()
-    secret = base64.b64decode(data["secret"])
+    secret = resolve_key(data, vault, getattr(args, "key", None))
     inc = sorted({*data.get("include_dirs", []), *(args.include_dir or [])})
     inc_changed = inc != sorted(data.get("include_dirs", []))
     data["include_dirs"] = inc
@@ -1491,6 +1557,27 @@ def cmd_mark(args):
           f"{updated} updated.")
 
 
+def cmd_split_vault(args):
+    """Move the signing key out of an existing vault into <name>.trapr-key. Nothing else changes."""
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    if not data.get("secret"):
+        sys.exit(f"{vault.name} already keeps its key apart.")
+    secret = base64.b64decode(data["secret"])
+    kp = Path(args.key_out).resolve() if args.key_out else key_path_for(vault)
+    if kp.exists() and not args.force:
+        sys.exit(f"{kp} exists. Pass --force to overwrite it.")
+    shutil.copy(vault, vault.with_suffix(".md.bak"))
+    write_key(kp, secret, data["name"])
+    data["key_sha256"] = key_sha256(secret)
+    data.pop("secret")
+    write_vault(vault, data)
+    print(f"Split {vault.name}: the key is now in {kp.name} (mode 600); the vault holds only the evidence index.\n"
+          f"Backup of the combined vault: {vault.with_suffix('.md.bak').name}. Delete it once the key is stored safely.\n"
+          "Hunting and verifying need only the vault; mark, refresh and timestamp also need the key "
+          "(beside the vault, --key, or TRAPR_KEY).")
+
+
 GATE_CHECK = r"""
 import json, os, re, subprocess, sys
 cfg = json.loads(os.environ["TRAPR_GATE"])
@@ -1516,22 +1603,72 @@ for f in missing:
 """
 
 
+def gate_config(data: dict | None, ptag: str | None = None, include: list[str] | None = None) -> dict:
+    return {"ptag": ptag or data["ptag"],
+            "include": sorted({*((data or {}).get("include_dirs", [])), *(include or [])}),
+            "ext": sorted(COMMENT), "skip": sorted(SKIP_DIRS)}
+
+
+def gate_missing(cfg: dict, root: Path) -> tuple[list[str], list[str]]:
+    """The same check as GATE_CHECK, for `trapr gate-check` and the gate action: tracked source files, and
+    those without a build reference."""
+    inc = [i.strip("/") for i in cfg["include"]]
+    skip = set(cfg["skip"])
+
+    def wanted(path: str) -> bool:
+        parts = path.split("/")
+        if os.path.splitext(path)[1].lower() not in cfg["ext"]:
+            return False
+        for i in inc:
+            if path.startswith(i + "/"):
+                return not any(x in skip for x in path[len(i) + 1:].split("/")[:-1])
+        return not any(x in skip or (x.startswith(".") and x != ".github") for x in parts[:-1])
+
+    out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True, check=True).stdout
+    files = [f for f in out.split("\0") if f and wanted(f)]
+    mark = re.compile(r"\b" + re.escape(cfg["ptag"]) + r"-[0-9a-f]{8}\b")
+    missing = [f for f in files if (root / f).is_file() and not mark.search(read(root / f))]
+    return files, missing
+
+
+def cmd_gate_check(args):
+    data = load_vault(Path(args.vault).resolve()) if args.vault else None
+    if not (data or args.ptag):
+        sys.exit("Pass --vault or --ptag.")
+    if args.ptag and not re.fullmatch(r"[0-9a-f]{8}", args.ptag):
+        sys.exit("--ptag is the 8-character project tag in every marker.")
+    inc = [x.strip() for i in (args.include_dir or []) for x in i.split(",") if x.strip()]
+    files, missing = gate_missing(gate_config(data, args.ptag, inc), Path(args.repo_dir))
+    with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a") as out:
+        out.write(f"missing={len(missing)}\n")
+    print(f"{len(files) - len(missing)}/{len(files)} source files carry a TrapR build reference.")
+    for f in missing:
+        print(f"::warning file={f}::no TrapR build reference yet")
+    if args.strict and missing:
+        sys.exit(1)
+
+
+GATE_ACTION_REF = "jaykrishna316/TrapR/gate@v{version}"
+
+
 def cmd_gate_workflow(args):
     """Print a GitHub workflow for the PROTECTED repo: a pull-request check that every source file
     carries a marker. It holds no secret (the project tag is already in every file); missing markers
-    trigger the private sync, which marks the PR branch, and the check passes on the bot's push."""
+    trigger the private sync, which marks the PR branch, and the check passes on the bot's push.
+
+    By default the workflow calls TrapR's pinned gate action, so upgrading is a one-line change of its
+    version. --inline prints the older self-contained workflow instead."""
     data = load_vault(Path(args.vault).resolve())
-    cfg = {"ptag": data["ptag"], "include": sorted({*data.get("include_dirs", []), *(args.include_dir or [])}),
-           "ext": sorted(COMMENT),
-           "skip": sorted(SKIP_DIRS)}
+    cfg = gate_config(data, include=args.include_dir)
     branches = args.branch or ["main"]
-    check = "\n".join("          " + l if l else "" for l in GATE_CHECK.strip("\n").splitlines())
-    print(f"""# TrapR gate: every source file must carry a TrapR build reference before it reaches
+    head = f"""# TrapR gate: every source file must carry a TrapR build reference before it reaches
 # {", ".join(branches)}. Generated by `trapr gate-workflow`; make "trapr-gate" a required status check.
 #
 # Optional secret TRAPR_DISPATCH_TOKEN: a fine-grained token on {args.vaults_repo} with only
 # "Actions: Read and write". With it, a pull request with unmarked files asks the private sync to mark
 # them right away; without it, the scheduled sync does it. It cannot read the vaults repo's files.
+# Pull requests from forks pass with a warning: the sync can't push to a fork, so it marks those files
+# on the guarded branch after the merge.
 name: trapr-gate
 on:
   pull_request:
@@ -1548,7 +1685,20 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Check build references
+"""
+    if not args.inline:
+        ref = args.action_ref or GATE_ACTION_REF.format(version=VERSION)
+        print(head + f"""      - uses: {ref}
+        with:
+          ptag: "{cfg['ptag']}"
+          include: "{",".join(cfg['include'])}"
+          vaults-repo: "{args.vaults_repo}"
+          dispatch-token: ${{{{ secrets.TRAPR_DISPATCH_TOKEN }}}}
+""")
+        return
+    check = "\n".join("          " + l if l else "" for l in GATE_CHECK.strip("\n").splitlines())
+    fork = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository"
+    print(head + f"""      - name: Check build references
         id: check
         env:
           TRAPR_GATE: '{json.dumps(cfg, separators=(",", ":"))}'
@@ -1576,8 +1726,12 @@ jobs:
           ref=$(gh api repos/{args.vaults_repo} --jq .default_branch) || {{ echo "::warning::TRAPR_DISPATCH_TOKEN can't see {args.vaults_repo}. Give it access to that repo with Actions: Read and write."; exit 1; }}
           gh api -X POST repos/{args.vaults_repo}/actions/workflows/trapr-sync.yml/dispatches -f ref="$ref" -f "inputs[repo]=${{{{ github.repository }}}}"
           echo "Asked {args.vaults_repo} to sync this repo."
+      - name: Pull request from a fork
+        if: ${{{{ steps.check.outputs.missing != '0' && {fork} }}}}
+        run: |
+          echo "::warning::${{{{ steps.check.outputs.missing }}}} file(s) in this fork's pull request have no TrapR build reference. The sync can't push to a fork, so it marks them on the guarded branch after the merge. Passing."
       - name: Fail until every file is marked
-        if: ${{{{ always() && steps.check.outputs.missing != '0' }}}}
+        if: ${{{{ always() && steps.check.outputs.missing != '0' && !({fork}) }}}}
         run: |
           echo "::error::${{{{ steps.check.outputs.missing }}}} file(s) have no TrapR build reference yet. TrapR's sync adds them with a comment-only commit; this check re-runs on that push."
           exit 1
@@ -2444,6 +2598,122 @@ def cmd_hunt(args):
 
 
 
+# ============================================================================ doctor
+def _api(path: str, token: str | None):
+    try:
+        return fetch_json(f"https://api.github.com/{path}", token), None
+    except urllib.error.HTTPError as e:
+        return None, e.code
+    except Exception as e:   # offline, DNS, proxy
+        return None, str(e)
+
+
+def doctor_checks(data: dict, vault: Path, token: str | None, vaults_repo: str | None, branch: str) -> list[tuple[str, str]]:
+    """(level, message) pairs: ok, warn or error. Reads only; changes nothing."""
+    out: list[tuple[str, str]] = []
+    ok = lambda m: out.append(("ok", m))      # noqa: E731
+    warn = lambda m: out.append(("warn", m))  # noqa: E731
+    err = lambda m: out.append(("error", m))  # noqa: E731
+    ok(f"vault `{vault.name}` loads: {len(data['files'])} files, {len(data['canaries'])} canaries, TrapR {data.get('version', '?')}")
+    if data.get("version") and data["version"] != VERSION:
+        warn(f"the vault was written by TrapR {data['version']}; this is {VERSION}. `trapr refresh` updates it.")
+    if not (data.get("secret") or resolve_key(data, vault, required=False)):
+        warn("no signing key with this vault: hunting and verifying work, but refresh, mark and timestamps need the key")
+    repo = data.get("repo")
+    if not repo:
+        warn("the vault names no GitHub repo (protect --github owner/name), so the remote checks are skipped")
+        return out
+    if not token:
+        warn("no GitHub token (GITHUB_TOKEN, GH_TOKEN or `gh auth login`): remote checks skipped")
+        return out
+    if not vaults_repo:
+        try:
+            vaults_repo = git_remote_repo(vault.parent)
+        except Exception:
+            vaults_repo = None
+    meta, e = _api(f"repos/{repo}", token)
+    if meta is None:
+        err(f"can't read {repo} ({e}): check the token can see it")
+        return out
+    ok(f"{repo} is {'private' if meta.get('private') else 'public'}, default branch {meta.get('default_branch')}")
+    perms = meta.get("permissions") or {}
+    if perms and not perms.get("push"):
+        warn(f"this token can't push to {repo}; the sync's token needs Contents: Read and write there")
+    wf, e = _api(f"repos/{repo}/contents/.github/workflows/trapr-gate.yml?ref={branch}", token)
+    if wf is None:
+        warn(f"{repo} has no .github/workflows/trapr-gate.yml on {branch}: add one with `trapr gate-workflow`")
+    else:
+        try:
+            text = base64.b64decode(wf.get("content", "")).decode("utf-8", "ignore")
+        except Exception:
+            text = ""
+        m = re.search(r"uses:\s*\S+/gate@v?([\w.]+)", text)
+        if m and m.group(1) != VERSION:
+            warn(f"the gate calls TrapR's gate action {m.group(1)}; this is {VERSION}")
+        elif m:
+            ok(f"the gate calls TrapR's gate action {VERSION}")
+        else:
+            ok("the gate workflow is inline (`trapr gate-workflow` now prints one that calls the pinned action)")
+        if data["ptag"] not in text:
+            err(f"the gate workflow doesn't check for this vault's project tag {data['ptag']}")
+    rules, e = _api(f"repos/{repo}/rules/branches/{branch}", token)
+    prot, _ = _api(f"repos/{repo}/branches/{branch}/protection/required_status_checks", token)
+    required = {c.get("context") for r in (rules or []) if r.get("type") == "required_status_checks"
+                for c in (r.get("parameters") or {}).get("required_status_checks", [])}
+    required |= set((prot or {}).get("contexts") or []) | {c.get("context") for c in (prot or {}).get("checks") or []}
+    if "trapr-gate" in required:
+        ok(f"trapr-gate is a required status check on {branch}")
+    elif rules is None and prot is None:
+        warn(f"couldn't read {branch}'s rulesets or protection; make trapr-gate a required status check")
+    else:
+        warn(f"trapr-gate isn't a required status check on {branch}: unmarked files can still merge")
+    if not vaults_repo:
+        warn("no vaults repo given (--vaults-repo) or found from the vault's folder: its checks are skipped")
+        return out
+    vm, e = _api(f"repos/{vaults_repo}", token)
+    if vm is None:
+        warn(f"can't read the vaults repo {vaults_repo} ({e})")
+        return out
+    if not vm.get("private"):
+        err(f"the vaults repo {vaults_repo} is PUBLIC. Vaults hold your signing key: make it private now")
+    else:
+        ok(f"the vaults repo {vaults_repo} is private")
+    for name, what in (("trapr-sync.yml", "sync"), ("trapr-hunt.yml", "hunt")):
+        runs, e = _api(f"repos/{vaults_repo}/actions/workflows/{name}/runs?per_page=1", token)
+        if runs is None:
+            warn(f"no {name} workflow found in {vaults_repo} ({e}): the {what} doesn't run")
+            continue
+        last = (runs.get("workflow_runs") or [None])[0]
+        if not last:
+            warn(f"{name} has never run")
+        elif last.get("conclusion") not in ("success", None):
+            warn(f"the last {what} run ({last.get('created_at', '?')[:10]}) ended {last.get('conclusion')}: {last.get('html_url')}")
+        else:
+            ok(f"the last {what} run ({last.get('created_at', '?')[:10]}) {last.get('conclusion') or last.get('status')}")
+    return out
+
+
+def cmd_doctor(args):
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    checks = doctor_checks(data, vault, github_token(), args.vaults_repo, args.branch)
+    gha = os.environ.get("GITHUB_ACTIONS") == "true"
+    icon = {"ok": "✓", "warn": "⚠", "error": "✗"}
+    for level, msg in checks:
+        if gha and level != "ok":
+            print(f"::{'warning' if level == 'warn' else 'error'}::{msg}")
+        else:
+            print(f"{icon[level]} {msg}")
+    if gha and os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("## trapr doctor\n\n" + "\n".join(f"- {icon[lv]} {m}" for lv, m in checks) + "\n")
+    errors = sum(lv == "error" for lv, _ in checks)
+    warns = sum(lv == "warn" for lv, _ in checks)
+    print(f"\n{errors} problem(s), {warns} warning(s).")
+    if errors or (args.strict and warns):
+        sys.exit(1)
+
+
 # ============================================================================ findings ledger
 # Every suspect repo a hunt finds is recorded once, with what you decided about it, so the next hunt reports only
 # what's new: one issue per new suspect repo, not one issue per run repeating last week's findings.
@@ -2916,7 +3186,7 @@ def commitment_bytes(data: dict) -> bytes:
     """Canonical, secret-free statement of everything the vault can later prove."""
     body = {
         "trapr": VERSION, "project": data.get("repo") or data["name"], "created": data["created"],
-        "ptag": data["ptag"], "secret_sha256": hashlib.sha256(base64.b64decode(data["secret"])).hexdigest(),
+        "ptag": data["ptag"], "secret_sha256": data.get("key_sha256") or key_sha256(base64.b64decode(data["secret"])),
         "canaries": {n: {"kind": c.get("kind", "bucket"), "path": c["path"],
                          "consts": canary_consts(c), "probes": c["probes"], "expected": c["expected"]}
                      for n, c in sorted(data["canaries"].items())},
@@ -3160,8 +3430,17 @@ def main():
     p.add_argument("--no-markers", action="store_true")
     p.add_argument("--no-spdx", action="store_true")
     p.add_argument("--no-timestamp", action="store_true", help="don't submit the commitment to OpenTimestamps")
+    p.add_argument("--split-key", action="store_true",
+                   help="keep the signing key in <name>.trapr-key, apart from the vault (hunting needs only the vault)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
+
+    p = sub.add_parser("doctor", help="check the setup: vault, gate, required check, vaults repo, last runs (reads only)")
+    p.set_defaults(fn=cmd_doctor)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--vaults-repo", help="owner/name of the private vaults repo (default: the vault folder's git remote)")
+    p.add_argument("--branch", default="main", help="guarded branch to check (default: main)")
+    p.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
 
     p = sub.add_parser("triage", help="record what a suspect repo is (credited, allowed, dismissed, known), or list the ledger")
     p.set_defaults(fn=cmd_triage)
@@ -3177,9 +3456,16 @@ def main():
     p.add_argument("summaries", nargs="+")
     p.add_argument("--out", default="trapr-reports/issues")
 
+    p = sub.add_parser("split-vault", help="move the signing key out of a vault into <name>.trapr-key")
+    p.set_defaults(fn=cmd_split_vault)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--key-out", help="where to write the key (default: beside the vault)")
+    p.add_argument("--force", action="store_true")
+
     p = sub.add_parser("refresh", help="re-fingerprint after code changes (same key)")
     p.set_defaults(fn=cmd_refresh)
     p.add_argument("--vault", required=True)
+    p.add_argument("--key", help="signing key file (or the key) for a vault that keeps it apart")
     p.add_argument("--repo-dir", default=".")
     p.add_argument("--no-markers", action="store_true", help="don't mark new files")
     p.add_argument("--include-dir", action="append", metavar="PATH", help="also protect this hidden folder (saved in the vault)")
@@ -3187,6 +3473,7 @@ def main():
     p = sub.add_parser("mark", help="mark another branch with the same key (vault entries are only added, never changed)")
     p.set_defaults(fn=cmd_mark)
     p.add_argument("--vault", required=True)
+    p.add_argument("--key", help="signing key file (or the key) for a vault that keeps it apart")
     p.add_argument("--repo-dir", default=".")
     p.add_argument("--license", help="SPDX license id (default: the one used at protect)")
     p.add_argument("--owner", help="copyright holder for SPDX headers")
@@ -3202,6 +3489,16 @@ def main():
     p.add_argument("--branch", action="append", help="branches to guard (repeatable; default: main)")
     p.add_argument("--vaults-repo", required=True, help="owner/name of your PRIVATE vaults repo")
     p.add_argument("--include-dir", action="append", metavar="PATH", help="hidden folders the sync also marks")
+    p.add_argument("--inline", action="store_true", help="self-contained workflow instead of TrapR's pinned gate action")
+    p.add_argument("--action-ref", help=f"gate action to call (default: {GATE_ACTION_REF.format(version=VERSION)})")
+
+    p = sub.add_parser("gate-check", help="list tracked source files without a build reference (what the gate checks)")
+    p.set_defaults(fn=cmd_gate_check)
+    p.add_argument("--vault", help="vault (or pass --ptag: the check needs no secret)")
+    p.add_argument("--ptag", help="the project tag in every marker")
+    p.add_argument("--repo-dir", default=".")
+    p.add_argument("--include-dir", action="append", metavar="PATH", help="hidden folders that are marked too (repeatable or comma-separated)")
+    p.add_argument("--strict", action="store_true", help="exit 1 when any file is unmarked")
 
     p = sub.add_parser("verify", help="check a file, folder, git URL, or GitHub file URL")
     p.set_defaults(fn=cmd_verify)

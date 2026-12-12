@@ -316,7 +316,9 @@ def main() -> int:
     same_without_flag = ts.load_vault(vault)["files"]["myproj/utils.py"]["tok"] == old_fp
     run("mark", "--vault", str(vault), "--repo-dir", str(br), "--update-existing")
     data5 = ts.load_vault(vault)
-    gate = run("gate-workflow", "--vault", str(vault), "--vaults-repo", "alice/vaults", "--branch", "main")
+    gate = run("gate-workflow", "--vault", str(vault), "--vaults-repo", "alice/vaults", "--branch", "main", "--inline")
+    gate_action = run("gate-workflow", "--vault", str(vault), "--vaults-repo", "alice/vaults")
+    gate_unmarked = run("gate-check", "--ptag", data["ptag"], "--repo-dir", str(br), "--include-dir", ".claude")
 
     checks = [
         ("protect: vault written outside the repo", vault.exists() and repo not in vault.parents),
@@ -373,6 +375,12 @@ def main() -> int:
          "name: trapr-gate" in gate and data["ptag"] in gate and data["secret"] not in gate
          and "secrets.TRAPR_DISPATCH_TOKEN" in gate and '".claude"' in gate
          and "github.event_name == 'push'" in gate),
+        ("gate-workflow --inline: a fork's pull request passes with a warning, others fail until marked",
+         "Pull request from a fork" in gate and "head.repo.full_name != github.repository" in gate),
+        ("gate-workflow: by default calls the pinned gate action with the tag",
+         f"uses: jaykrishna316/TrapR/gate@v{ts.VERSION}" in gate_action and data["ptag"] in gate_action
+         and data["secret"] not in gate_action),
+        ("gate-check: counts the marked files the same way the workflow does", "source files carry" in gate_unmarked),
         ("refresh: same key, new file marked", data2["ptag"] == data["ptag"]
          and "myproj/new_module.py" in data2["files"] and data2["files"]["myproj/new_module.py"]["marked"]),
     ]

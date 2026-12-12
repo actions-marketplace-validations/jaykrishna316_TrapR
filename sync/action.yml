@@ -1,0 +1,72 @@
+name: "TrapR sync"
+description: "Keep TrapR markers and fingerprints current on your protected repos, from your PRIVATE vaults repo."
+author: "Jayakrishna Ichapurapu"
+branding:
+  icon: "refresh-cw"
+  color: "orange"
+
+# Use in the PRIVATE vaults repo, after actions/checkout. For each project in the config, it marks new files
+# on every listed branch (and on open pull requests into them), refreshes fingerprints on the primary
+# branch, and commits the updated vaults back to this repo. The key never leaves this repo.
+inputs:
+  token:
+    description: "Fine-grained token limited to the protected repos, with Contents: Read and write and Pull requests: Read and write."
+    required: true
+  key:
+    description: "Optional: the signing key, for vaults that keep it apart (`protect --split-key`, `trapr split-vault`). Not needed when the key file sits beside each vault."
+    default: ""
+  config:
+    description: "Path of trapr-sync.json (vault paths in it are relative to its folder)."
+    default: "trapr-sync.json"
+  pr:
+    description: "Only this pull request number (sent by the trapr-gate check)."
+    default: ""
+  repo:
+    description: "owner/name of the repo that pull request is in."
+    default: ""
+  commit:
+    description: "Commit the updated vaults back to this repo (needs contents: write)."
+    default: "true"
+  python-version:
+    description: "Python version to use."
+    default: "3.12"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Refuse to run in a public repository
+      if: ${{ github.event.repository.private != true }}
+      shell: bash
+      run: |
+        echo "::error::TrapR's sync handles your vault's secret key. Run it only in a private repository."
+        exit 1
+
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Mark new files and refresh fingerprints
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TRAPR_PR: ${{ inputs.pr }}
+        TRAPR_PR_REPO: ${{ inputs.repo }}
+        TRAPR_TOOL: ${{ github.action_path }}/../trapr.py
+        TRAPR_KEY: ${{ inputs.key }}
+        CONFIG: ${{ inputs.config }}
+      run: python3 "${{ github.action_path }}/trapr_sync.py" "$CONFIG"
+
+    - name: Commit updated vaults
+      if: ${{ always() && inputs.commit == 'true' }}
+      shell: bash
+      run: |
+        git add -- '*.trapr-vault.md'
+        if git diff --cached --quiet; then echo "Vaults unchanged."; exit 0; fi
+        git -c user.name=trapr-bot -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+          commit -q -m "Vaults: sync $(date -u +%F)"
+        # runs for other repos may have committed their own vaults meanwhile
+        for i in 1 2 3 4 5; do
+          git pull -q --rebase && git push -q && exit 0
+          sleep $((i * 3))
+        done
+        echo "::error::could not push the updated vaults"; exit 1

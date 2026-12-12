@@ -4,7 +4,8 @@
 # build-id: 8113f5bb-315f02c9
 """Keep TrapR markers and fingerprints current on your protected repos.
 
-Runs from your PRIVATE vaults repo (see trapr-sync.yml). For every project in trapr-sync.json and
+Runs from your PRIVATE vaults repo, as TrapR's sync action (sync/action.yml) or a copy in tools/ (see
+examples/vaults-repo/trapr-sync.yml). For every project in trapr-sync.json and
 every branch listed for it:
   1. shallow-clone the branch,
   2. run `trapr mark` with the project's vault: new files get markers and SPDX headers, and on the
@@ -26,7 +27,9 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TRAPR = HERE / "trapr.py"
+# trapr.py beside this file (a copy in tools/), or the action's own copy one folder up; TRAPR_TOOL overrides
+TRAPR = Path(os.environ.get("TRAPR_TOOL") or (HERE / "trapr.py" if (HERE / "trapr.py").exists() else HERE.parent / "trapr.py"))
+CONFIG_DIR = Path.cwd()   # vault paths in trapr-sync.json are relative to the config file's folder (set in main)
 BOT = ["-c", "user.name=trapr-bot", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"]
 MSG = "Add TrapR build references to new files"
 
@@ -96,7 +99,7 @@ def sync_pr(proj: dict, pr: dict, work: Path) -> str:
 
 def sync_branch(proj: dict, branch: str, work: Path, pr: int | None = None) -> str:
     repo = proj["repo"]
-    vault = HERE.parent / proj["vault"]
+    vault = CONFIG_DIR / proj["vault"]
     d = work / f"{repo.replace('/', '_')}-{branch.replace('/', '_')}"
     if d.exists():
         return f"{repo}@{branch}: already done in this run."
@@ -124,7 +127,10 @@ def sync_branch(proj: dict, branch: str, work: Path, pr: int | None = None) -> s
 
 
 def main() -> int:
-    cfg = json.loads(Path(sys.argv[1] if len(sys.argv) > 1 else HERE.parent / "trapr-sync.json").read_text())
+    global CONFIG_DIR
+    path = Path(sys.argv[1] if len(sys.argv) > 1 else "trapr-sync.json").resolve()
+    CONFIG_DIR = path.parent
+    cfg = json.loads(path.read_text())
     failed = 0
     only_pr, only_repo = os.environ.get("TRAPR_PR", "").strip(), os.environ.get("TRAPR_PR_REPO", "").strip()
     with tempfile.TemporaryDirectory(prefix="trapr-sync-") as tmp:
