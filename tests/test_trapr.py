@@ -272,7 +272,7 @@ def main() -> int:
     (sus / "with_broken_imports.py").write_text(
         "from myproj.internal import Engine\nimport not_installed_anywhere as nia\nLIMIT = nia.MAX\n\n"
         "class Worker(Engine):\n    pass\n\n" + py_canary)
-    if ts.HAVE_TS:
+    if shutil.which("node"):
         js_canary = ts.canary_render("js", "routeIt", {**mixer, "variant": [0, 1, 2, 0]}, "esm")
         (sus / "with_broken_imports.js").write_text(
             "import { Engine } from './engine.js';\nconst LIMIT = Engine.MAX;\nclass Worker extends Engine {}\n\n" + js_canary)
@@ -343,18 +343,18 @@ def main() -> int:
         ("LLM-style rewrite → flagged", grade("llm_rewrite.py") in ("strong", "moderate")),
         ("canary rewritten with reduce → definitive", grade("rewrite_reduce.py") == "definitive"),
         ("canary hidden as a method → definitive", grade("as_method.py") == "definitive"),
-        ("canary ported to JS → definitive (constants-only 'strong' without tree-sitter)",
-         grade("ported.js") == ("definitive" if ts.HAVE_TS and shutil.which("node") else "strong")),
+        ("canary ported to JS → definitive (with or without tree-sitter; constants-only 'strong' without Node)",
+         grade("ported.js") == ("definitive" if shutil.which("node") else "strong")),
         ("booby trap → canary caught", grade("booby_trap.py") == "definitive"),
-        ("rolling canary ported to JS with forEach → definitive (strong without tree-sitter)",
-         grade("palette_port.js") == ("definitive" if ts.HAVE_TS and shutil.which("node") else "strong")),
+        ("rolling canary ported to JS with forEach → definitive (strong without Node)",
+         grade("palette_port.js") == ("definitive" if shutil.which("node") else "strong")),
         ("mixer canary rewritten as a class method with class constants → definitive", grade("router_class.py") == "definitive"),
         ("checksum canary rewritten as a while loop → definitive", grade("tagger_while.py") == "definitive"),
         ("booby trap → module code NOT executed", not list(tmp.rglob("PWNED"))),
         ("canary next to broken imports and a missing base class → definitive (py)",
          grade("with_broken_imports.py") == "definitive"),
         ("canary next to broken imports and a missing base class → definitive (js)",
-         grade("with_broken_imports.js") == "definitive" or not (ts.HAVE_TS and shutil.which("node"))),
+         grade("with_broken_imports.js") == "definitive" or not shutil.which("node")),
         ("FNV lookalike → not flagged", "lookalike.py" not in found),
         ("unrelated code → not flagged", "unrelated.py" not in found),
         ("mark: a branch file gets exactly main's header (merges cleanly)",

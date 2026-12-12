@@ -617,8 +617,55 @@ def _py_isolate(body: list) -> list:
     return out
 
 
+TS_EXT = {".ts", ".mts", ".cts"}   # Node strips their types itself; .tsx (JSX) isn't supported
+_JS_SIG = re.compile(
+    r"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*(?P<f>[A-Za-z_$][\w$]*)\s*(?:<[^<>(){}]*>)?\s*"
+    r"\((?P<fa>[^()]*)\)\s*(?::\s*[^{};=()]+)?\{"
+    r"|(?:export\s+)?(?:const|let|var)\s+(?P<v>[A-Za-z_$][\w$]*)\s*(?::\s*[^=;{}()]+)?=\s*(?:async\s+)?"
+    r"(?:function\s*[\w$]*\s*\((?P<va>[^()]*)\)|\((?P<aa>[^()]*)\)\s*(?::\s*[^={};()]+)?=>)\s*(?::\s*[^{};()]+)?\{")
+
+
+def _js_fallback(text: str) -> tuple[str, list[str]]:
+    """JavaScript/TypeScript function extraction without tree-sitter: top-level function declarations and
+    `const f = function/arrow` with a braced body, nothing else. It is deliberately strict, because what it keeps
+    gets run: no parentheses in parameter lists (so no calls in default values), and a segment is dropped if it
+    holds anything this simple scanner can't read safely (a slash, which may start a regex or comment; a
+    backtick template; a backslash escape; HTML-comment tokens). Classes are skipped: their static fields run
+    when the class is defined."""
+    clean = strip_comments(text, ".js")
+    masked = _STR_MASK.sub(lambda m: m.group()[0] + "x" * (len(m.group()) - 2) + m.group()[-1], clean)
+    keep, names = [], []
+    depth, i = 0, 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (i == 0 or not (masked[i - 1].isalnum() or masked[i - 1] in "_$.")):
+            m = _JS_SIG.match(masked, i)
+            if m:
+                params = m.group("fa") or m.group("va") or m.group("aa") or ""
+                d, j = 1, m.end()
+                while j < len(masked) and d:
+                    d += {"{": 1, "}": -1}.get(masked[j], 0)
+                    j += 1
+                seg = clean[i:j]
+                if not d and not re.search(r"\bnew\b", params) and not any(t in seg for t in ("/", "`", "\\", "<!--", "-->")):
+                    seg = re.sub(r"^export\s+(?:default\s+)?", "", seg)
+                    seg = re.sub(r"^(?:const|let)\b", "var", seg)
+                    keep.append(f"try {{ {seg} }} catch (e) {{}}" if seg.startswith("var") else seg)
+                    names.append(m.group("f") or m.group("v"))
+                i = j
+                continue
+        i += 1
+    return "\n".join(keep), names
+
+
 def harness(text: str, ext: str) -> tuple[str, list[str]]:
     names: list[str] = []
+    if ext in TS_EXT or (ext in JS_EXT and not HAVE_TS):
+        return _js_fallback(text)
     if ext == ".py":
         try:
             tree = pyast.parse(text)
@@ -858,6 +905,23 @@ def canary_behavior(src: str, names: list[str], lang: str, canaries: dict) -> li
     return out
 
 
+_NODE_FLAG: list[str] | None = None
+
+
+def node_sandbox_flags(script: Path) -> list[str]:
+    global _NODE_FLAG
+    if _NODE_FLAG is None:
+        _NODE_FLAG = []
+        for flag in ("--permission", "--experimental-permission"):
+            try:
+                if subprocess.run(["node", flag, "-e", "0"], capture_output=True, timeout=10).returncode == 0:
+                    _NODE_FLAG = [flag]
+                    break
+            except Exception:
+                break
+    return [*_NODE_FLAG, f"--allow-fs-read={script}"] if _NODE_FLAG else []
+
+
 def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeout: float = 30,
                 mods: list[int] | None = None, one: bool = False) -> dict:
     """Run the named functions in a sandboxed process. With `mods` left out, returns {name: [f(k, MOD)]}
@@ -872,7 +936,9 @@ def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeou
             cmd = [sys.executable, "-I", "-c", _PY_RUNNER]
         elif lang in ("js", "ts") and shutil.which("node"):
             (Path(tmp) / "run.cjs").write_text(_JS_RUNNER)
-            cmd = ["node", str(Path(tmp) / "run.cjs")]
+            # Node's permission model, where available: the suspect code can read nothing but the runner
+            # and can't write files, start processes or load native addons.
+            cmd = ["node", *node_sandbox_flags(Path(tmp) / "run.cjs"), str(Path(tmp) / "run.cjs")]
         else:
             return {}
         try:
@@ -1802,7 +1868,7 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
     consts = ({n: h for n, c in data["canaries"].items() if (h := constant_hits(text, c))}
               if ext in COMMENT else {})
     behavior = []
-    lang = "py" if ext == ".py" else "js" if ext in JS_EXT else None
+    lang = "py" if ext == ".py" else "js" if ext in JS_EXT else "ts" if ext in TS_EXT else None
     # every canary kind uses arithmetic; files without any of these can't contain one
     if data["canaries"] and lang and any(t in text for t in ("^", "%", "&", "imul", "xor", "mod", ">>", "<<", "*")):
         behavior = canary_behavior(*harness(text, ext), lang, data["canaries"])

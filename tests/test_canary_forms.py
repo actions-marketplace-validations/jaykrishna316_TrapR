@@ -123,6 +123,39 @@ def main() -> int:
     else:
         print("  skip JS (no JS function extraction available)")
 
+    print("TypeScript (Node strips the types; no compiler, no tree-sitter needed)")
+    ts_code = ts.canary_render("ts", "slotFor", c)
+    ts_copy = ts_code.replace("slotFor", "pickShard").replace("export ", "")
+    g, r = grade(ts_copy, ".ts", data)
+    check("renamed TS copy of a canary: definitive by behavior", g == "definitive", f"got {g}")
+    ts_one = f'''export const bucket = (id: string): number => {{
+  let x: number = {c["seed"]};
+  for (const b of new TextEncoder().encode(id)) {{
+    x = (x ^ b) >>> 0;
+    x = Math.imul(x, {c["mult"]}) >>> 0;
+    x = (x ^ (x >>> {c["rot"]})) >>> 0;
+  }}
+  return ((x ^ (x >>> 16)) >>> 0) % 100;
+}};
+'''
+    g, r = grade(ts_one, ".ts", data)
+    check("TS arrow function, one argument, % 100 built in: definitive", g == "definitive", f"got {g}")
+
+    print("the JS/TS extractor without tree-sitter keeps only what is safe to run")
+    evil = ('function f(a = require("fs").rmSync("/")) { return 1 }\n'
+            'const g = (k, n) => { return k.length % n }\n'
+            'function h(k) { return /x}/.test(k) }\n'
+            'class C { static x = boom(); m(k, n) { return 1 } }\n'
+            'function t(k) { return `${k}` }\n'
+            'const n2 = (a = new Thing) => { return a }\n')
+    src, names = ts._js_fallback(evil)
+    check("calls in defaults, regex literals, templates, `new` in defaults and classes are dropped",
+          names == ["g"] and "require" not in src and "boom" not in src, str(names))
+    if ts.shutil.which("node") and ts.node_sandbox_flags(Path("x")):
+        trap = 'function sh(k, n) { require("fs").writeFileSync("PWNED", "x"); return 1 }\n'
+        out = ts.run_harness(trap, ["sh"], "js", ["a"], mods=[10])
+        check("Node runs suspect code with no file access", not out, str(out))
+
     print("near-misses and trivial functions stay non-definitive")
     misses = {
         "wrong multiplier": body({**c, "mult": c["mult"] ^ 2}, "return h % n"),
