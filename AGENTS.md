@@ -26,7 +26,7 @@ printed in full, or uploaded anywhere.
 ```bash
 TS_DIR="${HOME}/.trapr" && mkdir -p "$TS_DIR"
 curl -fsSL -o "$TS_DIR/trapr.py" \
-  https://raw.githubusercontent.com/jaykrishna316/TrapR/v1.0.0/trapr.py
+  https://raw.githubusercontent.com/jaykrishna316/TrapR/v2.0.0/trapr.py
 python3 "$TS_DIR/trapr.py" --version        # expect 1.0.0
 ```
 
@@ -66,7 +66,8 @@ them small and obviously useful.
   2. that they should never commit it (it holds the secret key);
   3. how to hunt later: open the vault in an agent and say *"Follow the playbook in this file"*,
      or run `python3 ~/.trapr/trapr.py hunt --vault <vault>`;
-  4. optionally: `trapr probe-models --vault <vault>` checks whether local or cloud AI models reproduce the canaries.
+  4. optionally: `trapr probe-models --vault <vault>` (ModelScope) checks whether local AI models reproduce the
+     canaries; a cloud model needs `--allow-cloud`, which only the user can decide to pass.
 
 ## Hard rules
 

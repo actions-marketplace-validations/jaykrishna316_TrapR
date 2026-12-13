@@ -1,5 +1,52 @@
 # Changelog
 
+## 2.0.0 (unreleased)
+
+ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenance graph and AI exposure history.
+
+**ModelScope (`probe-models`)**
+- **Five probe strategies:** signature (default), description, context, cross-language and progressive disclosure,
+  each with two prompt templates (with and without the project name). Progressive runs record the first stage that
+  reproduced the canary; its last stage is a skeleton with every secret constant masked.
+- **Controls from a decoy canary minted per run:** a positive control (repeat the decoy; a model that can't has its
+  misses marked inconclusive) and a negative control (a reply matching the decoy is invalid).
+- **Levels 0 to 3** from secret-probe behavior, secret constants, and textual and structural similarity.
+- **TypeScript canaries are probed too.**
+- **Providers:** a registry with `ollama`, `vllm`, `lmstudio`, `openai`-compatible and `anthropic` built in,
+  `--provider-plugin` for more. Model versions reported by the provider are recorded.
+- **Experiment records:** every probe goes to `<name>.modelscope/experiments.jsonl`, append-only and hash-chained,
+  with the prompt, settings, model version, raw reply (or only its hash with `--no-raw`), scores, controls and a stable
+  experiment id. `--check-log` verifies the chain, `--rerun RUN_ID` repeats a run, `--compare` shows history.
+  Reports are written as Markdown and JSON.
+- **Cloud consent:** an endpoint outside this machine and your private network needs `--allow-cloud`, and TrapR prints
+  what is and isn't sent first. API keys are never stored; secret probes, their outputs and real canary bodies are
+  never sent.
+- `--samples` now defaults to 2 per prompt (from 3 per canary), since each strategy sends more than one prompt.
+
+**Evidence confidence**
+- Every finding is tiered **definitive** (cryptographic: a marker with its code, or canary behavior), **strong**
+  (structural or partial) or **lead** (weak), with each piece of evidence, a chance bound where one exists, what the
+  tier doesn't show and the next step. Reports have a confidence table; hunt summaries count findings per tier; MCP
+  results carry the tier; ModelScope rows use the same scale.
+
+**Provenance graph**
+- `trapr graph` and `hunt --graph PATH` link your repo to the forks, repos and packages a hunt found and to the models
+  ModelScope saw reproduce your code, with fork parents from GitHub and package source repos from PyPI and npm,
+  confidence and your triage decisions on each link. Output is JSON, Markdown with a Mermaid diagram and a timeline,
+  and Graphviz DOT.
+
+**AI exposure history**
+- `trapr exposure` (and `probe-models --compare`) summarizes every run per model: strongest result and when, first
+  exposure, latest result, trend, how many repeated experiments gave the same result, control results, evidence hashes
+  and the command to reproduce it.
+
+**Safety**
+- The Python harness now refuses file access, new processes and threads, sockets, native code and new imports with an
+  audit hook and resource limits, on top of the existing isolation. Suspect code that tries any of these fails instead.
+
+**Fixes**
+- TrapR failed to start on Python 3.10 and 3.11 because of a nested f-string in `protect`'s summary.
+
 ## 1.0.0 (unreleased)
 
 The nine changes from the November review, for accuracy, workflow and adaptability.

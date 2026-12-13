@@ -1,4 +1,4 @@
-# Push a tag like v1.0.0 to publish:
+# Push a tag like v2.0.0 to publish:
 #  1. a GitHub release with trapr.py, the MCP bundle (trapr-mcp.mcpb), their SHA-256 and the built package
 #     (the curl install path, the GitHub Action and one-click install in Claude Desktop). Not published to PyPI.
 #  2. the MCP server to the official MCP Registry as io.github.jaykrishna316/trapr, signed in with this
@@ -27,7 +27,7 @@ jobs:
           v=$(python trapr.py --version)
           [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "::error::trapr.py says $v but tag is ${GITHUB_REF_NAME}"; exit 1; }
       - name: Test
-        run: python tests/test_trapr.py && python tests/test_similarity.py && python tests/test_constants.py && python tests/test_units.py && python tests/test_mcp.py && python tests/test_canary_forms.py && python tests/test_grades.py && python tests/test_hunt.py && python tests/test_workflow.py && python tests/test_policy.py && python tests/test_sandbox.py && python tests/test_modelscope.py && python tests/benchmark.py --check
+        run: python tests/test_trapr.py && python tests/test_similarity.py && python tests/test_constants.py && python tests/test_units.py && python tests/test_mcp.py && python tests/test_canary_forms.py && python tests/test_grades.py && python tests/test_hunt.py && python tests/test_workflow.py && python tests/test_policy.py && python tests/test_sandbox.py && python tests/test_modelscope.py && python tests/test_provenance.py && python tests/benchmark.py --check
       - name: Build
         run: |
           pip install build

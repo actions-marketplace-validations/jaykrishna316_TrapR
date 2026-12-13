@@ -16,7 +16,9 @@ Later, from anywhere:
 
     python3 trapr.py hunt   --vault ../myproj.trapr-vault.md        # automated GitHub search
     python3 trapr.py verify --vault ../myproj.trapr-vault.md URL    # check one suspect
-    python3 trapr.py probe-models --vault ../myproj.trapr-vault.md  # did an AI model learn your code?
+    python3 trapr.py probe-models --vault ../myproj.trapr-vault.md  # ModelScope: can AI models reproduce your code?
+    python3 trapr.py exposure --vault ../myproj.trapr-vault.md      # model-probe history, per model
+    python3 trapr.py graph --vault ../myproj.trapr-vault.md         # where your code went: repos, forks, packages
     python3 trapr.py timestamp --vault ../myproj.trapr-vault.md     # prove when your traps existed
     python3 trapr.py refresh --vault ../myproj.trapr-vault.md       # after big code changes
 
@@ -51,7 +53,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 try:
     from tree_sitter_language_pack import get_parser as _ts_parser
@@ -2002,6 +2004,8 @@ def write_report(data: dict, findings: list[dict], source: str, out: Path, extra
     L = [f"# Copy hunt: {data.get('repo') or data['name']}, {dt.date.today()}", "",
          f"- Source: {source}",
          f"- Findings: {counts['definitive']} definitive · {counts['strong']} strong · {counts['moderate']} moderate", ""]
+    if findings:
+        L += confidence_table(findings)
     L += list(extra)
     for r in findings:
         L += [f"## {ICON[r['grade']]} {r['grade'].title()}: {r.get('repo') or ''} {r['suspect']}", ""]
@@ -2009,7 +2013,8 @@ def write_report(data: dict, findings: list[dict], source: str, out: Path, extra
             m = r["repo_meta"]
             L.append(f"- Repo created {m.get('created_at')}, license {m.get('license') or 'none'}, "
                      f"fork: {m.get('fork')}, ⭐ {m.get('stars')}")
-        L += [f"- {e}" for e in describe(r)] + [""]
+        L += [f"- {e}" for e in describe(r)]
+        L += confidence_lines(r, data) + [""]
     L += ["## Next steps", "", "1. Check whether the suspect credits the original (README, NOTICE, headers).",
           "2. Compare first-commit dates with your own history.",
           "3. If attribution is missing, ask politely first (an issue or an email). Escalate only if needed.", ""]
@@ -2377,8 +2382,11 @@ def hunt_pypi(data: dict, max_packages: int, min_score: float, log: list) -> lis
         label = f"pypi:{name}=={meta['info'].get('version')}"
         found = scan_package(data, label, f["url"], f["filename"], min_score)
         for r in found:
-            r["repo_meta"] = {"created_at": f.get("upload_time_iso_8601"), "license": meta["info"].get("license"),
-                              "fork": False, "stars": "n/a"}
+            info = meta["info"]
+            r["repo_meta"] = {"created_at": f.get("upload_time_iso_8601"), "license": info.get("license"),
+                              "fork": False, "stars": "n/a",
+                              "source_repo": next((g for u in [info.get("home_page"), *(info.get("project_urls") or {}).values()]
+                                                   if (g := github_repo_of(u))), None)}
         print(f"  {'•' if found else '·'} [pypi      ] {name:40} {len(found)} file(s) flagged")
         findings += found
     return findings
@@ -2409,7 +2417,10 @@ def hunt_npm(data: dict, max_packages: int, min_score: float, log: list) -> list
         label = f"npm:{name}@{meta.get('version')}"
         found = scan_package(data, label, tarball, "pkg.tgz", min_score)
         for r in found:
-            r["repo_meta"] = {"license": meta.get("license"), "fork": False, "stars": "n/a"}
+            repo_url = meta.get("repository")
+            repo_url = repo_url.get("url") if isinstance(repo_url, dict) else repo_url
+            r["repo_meta"] = {"license": meta.get("license"), "fork": False, "stars": "n/a",
+                              "source_repo": github_repo_of(repo_url or meta.get("homepage"))}
         print(f"  {'•' if found else '·'} [npm       ] {name:40} {len(found)} file(s) flagged")
         findings += found
     return findings
@@ -2478,7 +2489,7 @@ def hunt_forks(data: dict, token: str, max_forks: int, min_score: float, log: li
             if r and not r["markers"] and not r.get("uncorroborated_markers") and rel in marked:
                 stripped.append(rel)
                 r.update(suspect=f"https://github.com/{full}/blob/{branch}/{rel}", repo=full,
-                         repo_meta={"created_at": fk.get("created_at"), "fork": True,
+                         repo_meta={"created_at": fk.get("created_at"), "fork": True, "parent": repo,
                                     "stars": fk.get("stargazers_count"), "license": (fk.get("license") or {}).get("spdx_id")})
                 findings.append(r)
         if stripped:
@@ -2628,6 +2639,7 @@ def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
             try:
                 m = fetch_json(f"https://api.github.com/repos/{full}", token)
                 meta_cache[full] = {"created_at": m.get("created_at"), "fork": m.get("fork"),
+                                    "parent": (m.get("parent") or {}).get("full_name"),
                                     "stars": m.get("stargazers_count"),
                                     "license": (m.get("license") or {}).get("spdx_id")}
             except Exception:
@@ -2945,6 +2957,11 @@ def cmd_hunt(args):
     write_report(data, findings, f"hunt ({', '.join(sources) or 'nothing'})", report, extra)
     if getattr(args, "summary", None):
         write_summary(Path(args.summary), data, findings, verdicts, alert, ledger, report)
+    if getattr(args, "graph", None):
+        log_path = modelscope_dir(vault, data) / "experiments.jsonl"
+        exposure = exposure_summary(read_log(log_path)) if log_path.exists() else None
+        g = build_graph(data, summary_rows(data, findings, verdicts, alert, ledger), ledger, exposure)
+        print(f"🕸️  Provenance graph: {', '.join(str(x) for x in write_graph(g, Path(args.graph)))}")
 
 
 
@@ -3152,15 +3169,31 @@ def ledger_from_issues(ledger: dict, issues: list[dict]) -> int:
 def write_summary(path: Path, data: dict, findings: list[dict], verdicts: list[dict], alert: list[str],
                   ledger: dict | None, report: Path):
     counts = Counter(r["grade"] for r in findings)
-    states = (ledger or {}).get("projects", {}).get(data["name"], {}).get("repos", {})
     path.write_text(json.dumps({
         "project": data["name"], "report": str(report),
         "counts": {g: counts[g] for g in GRADES},
-        "repos": [{**{k: v[k] for k in ("repo", "grade", "files", "why")}, "originals": len(v["originals"]),
-                   "state": states.get(v["repo"], {}).get("state", "new"), "alert": v["repo"] in alert,
-                   "files_list": [r["suspect"] for r in findings if r.get("repo") == v["repo"]][:20]}
-                  for v in verdicts],
+        "confidence": {t: sum(TIER_OF_GRADE[r["grade"]] == t for r in findings) for t in CONFIDENCE_TIERS},
+        "repos": summary_rows(data, findings, verdicts, alert, ledger),
         "alert": alert}, indent=2) + "\n")
+
+
+def summary_rows(data: dict, findings: list[dict], verdicts: list[dict], alert: list[str] | None = None,
+                 ledger: dict | None = None) -> list[dict]:
+    """One row per suspect repo or package, as hunt summaries and the provenance graph use them."""
+    states = (ledger or {}).get("projects", {}).get(data["name"], {}).get("repos", {})
+    rows = []
+    for v in verdicts:
+        rs = [r for r in findings if r.get("repo") == v["repo"]]
+        verbatim = any(r["markers"] or r.get("uncorroborated_markers") or r["canary_behavior"]
+                       or any(len(h) >= 2 for h in r["canary_constants"].values()) for r in rs)
+        rows.append({**{k: v[k] for k in ("repo", "grade", "files", "why")}, "originals": len(v["originals"]),
+                     "originals_list": v["originals"][:50], "confidence": TIER_OF_GRADE[v["grade"]],
+                     "verbatim": verbatim, "source": rs[0].get("source") if rs else None,
+                     "meta": {k: x for k, x in (v.get("meta") or {}).items() if k in
+                              ("created_at", "fork", "parent", "license", "stars", "source_repo")},
+                     "state": states.get(v["repo"], {}).get("state", "new"), "alert": v["repo"] in (alert or []),
+                     "files_list": [r["suspect"] for r in rs][:20]})
+    return rows
 
 
 def cmd_triage(args):
@@ -3217,6 +3250,306 @@ def cmd_alerts(args):
         print(f"{k}={totals[k]}")
 
 
+# ============================================================================ evidence confidence
+# How sure a finding is, and why: a definitive match rests on something only your key could produce (a marker
+# backed by its file's code, a canary's secret behavior), with a bound on the chance of it happening by accident;
+# a strong one on structure or partial secrets; a lead on weak similarity alone. Each tier says what it does and
+# doesn't prove, and what would settle it.
+CONFIDENCE_TIERS = {
+    "definitive": "Definitive: cryptographic match",
+    "strong": "Strong: structural or partial match",
+    "lead": "Lead: weak similarity, needs review",
+}
+TIER_OF_GRADE = {"definitive": "definitive", "strong": "strong", "moderate": "lead"}
+TIER_LIMITS = {
+    "definitive": "Shows your code (or a marked line of it) is in this file. It doesn't show who copied it, when, "
+                  "or whether the license allows it.",
+    "strong": "Strong, but structure can also come from shared upstream code, a common pattern or a generator. "
+              "Compare the files by hand before acting.",
+    "lead": "Could be coincidence or common code. Don't act on a lead alone.",
+}
+TIER_NEXT = {
+    "definitive": "Check the license and attribution, then record a decision with `trapr triage`.",
+    "strong": "Look for your markers or canary functions elsewhere in the same repo (`trapr verify <repo URL>`).",
+    "lead": "Run `trapr verify` on the whole repo; a lead becomes strong or definitive only with more evidence.",
+}
+
+
+def _bits_phrase(bits: float | None) -> str | None:
+    if not bits:
+        return None
+    return f"about 1 in 2^{int(bits)} by chance" if bits < 512 else "far below 1 in 2^512 by chance"
+
+
+def behavior_bits(b: dict) -> float:
+    """How unlikely a canary behavior match is by chance, in bits."""
+    if b.get("form") == "two" and b.get("modulus") == MOD:
+        return b["matched"] * math.log2(MOD)
+    if b.get("modulus"):
+        return b["matched"] * math.log2(b["modulus"])
+    return 32.0 * b["matched"]
+
+
+def assess_evidence(r: dict, data: dict) -> dict:
+    """The confidence of one finding: its tier, each piece of evidence with its weight and, where it has one, the
+    chance of it happening by accident."""
+    thr = thresholds(data)
+    items = []
+    for m in r.get("markers", []):
+        items.append({"kind": "marker", "weight": "cryptographic", "bits": 64.0,
+                      "detail": f"marker of `{m}`, an HMAC tag only your key produces, with its file's code"})
+    for m in r.get("uncorroborated_markers", []):
+        items.append({"kind": "marker", "weight": "strong", "bits": 64.0,
+                      "detail": f"marker of `{m}` without its file's code: a marked line travelled, the code may not have"})
+    for m in r.get("unknown_markers", []):
+        items.append({"kind": "marker", "weight": "strong", "bits": 32.0,
+                      "detail": f"your project tag with an unknown file suffix (`{m}`)"})
+    for b in r.get("canary_behavior", []):
+        w = "cryptographic" if b.get("definitive") else "strong" if b["matched"] >= 2 else "weak"
+        items.append({"kind": "canary", "weight": w, "bits": round(behavior_bits(b), 1),
+                      "detail": f"canary `{b['canary']}` secret behavior {b['matched']}/{b['total']} via `{b['function']}()`"})
+    for n, hits in r.get("canary_constants", {}).items():
+        c = data["canaries"].get(n, {})
+        vals = [canary_consts(c).get(h) for h in hits] if c else []
+        bits = sum(math.log2(v) for v in vals if v) or None
+        items.append({"kind": "constants", "weight": "strong" if len(hits) >= 2 else "weak",
+                      "bits": round(bits, 1) if bits else None,
+                      "detail": f"canary `{n}` secret constants: {', '.join(hits)}"})
+    for s in r.get("structural", []):
+        strong = s["score"] >= thr["strong"] or (s.get("unit_mass", 0) >= thr["unit_strong"] and s.get("units", 0) >= 2)
+        detail = f"structure matches `{s['original']}` (token {s['tok']:.0%}, AST {s['ast']:.0%})"
+        if s.get("units"):
+            detail += f", {s['units']} of {s['unit_total']} functions"
+        items.append({"kind": "structure", "weight": "strong" if strong else "weak", "bits": None, "detail": detail})
+    if r.get("repo_reason"):
+        items.append({"kind": "repository", "weight": "strong", "bits": None,
+                      "detail": f"raised by its repository: {r['repo_reason']}"})
+    tier = TIER_OF_GRADE[r["grade"]]
+    order = {"cryptographic": 0, "strong": 1, "weak": 2}
+    items.sort(key=lambda i: (order[i["weight"]], -(i["bits"] or 0)))
+    lead = items[0] if items else None
+    basis = ("cryptographic" if tier == "definitive" else
+             "structural" if lead and lead["kind"] in ("structure", "repository") else
+             "partial secret" if lead else "none")
+    best_bits = max((i["bits"] for i in items if i["bits"] and i["weight"] != "weak"), default=None)
+    return {"tier": tier, "label": CONFIDENCE_TIERS[tier], "basis": basis,
+            "chance": _bits_phrase(best_bits) if tier == "definitive" else None,
+            "items": items, "limits": TIER_LIMITS[tier], "next": TIER_NEXT[tier]}
+
+
+def assess_model_row(row: dict) -> dict:
+    """ModelScope results on the same scale: a reproduction of the canary's secret behavior is definitive that
+    the model can reproduce your code; where it learned it (training data or a live fetch) stays open."""
+    if row["result"] != "level" or row["level"] == 0:
+        return {"tier": None, "label": result_label(row), "limits": MS_LIMITS[0]}
+    tier = "definitive" if row.get("definitive_behavior") else "strong" if row["level"] >= 2 else "lead"
+    return {"tier": tier, "label": CONFIDENCE_TIERS[tier],
+            "limits": ("Shows the model can reproduce your canary. " if tier != "lead" else "") + MS_LIMITS[1]}
+
+
+def confidence_lines(r: dict, data: dict) -> list[str]:
+    a = r.get("confidence") or assess_evidence(r, data)
+    L = [f"- Confidence: **{a['label']}**" + (f", {a['chance']}" if a.get("chance") else "")]
+    L += [f"  - {'🔐' if i['weight'] == 'cryptographic' else '◆' if i['weight'] == 'strong' else '◇'} {i['detail']}"
+          + (f" ({_bits_phrase(i['bits'])})" if i["bits"] and i["weight"] != "weak" else "") for i in a["items"]]
+    L += [f"- What this doesn't show: {a['limits']}", f"- Next: {a['next']}"]
+    return L
+
+
+def confidence_table(findings: list[dict]) -> list[str]:
+    c = Counter(TIER_OF_GRADE[r["grade"]] for r in findings)
+    return ["## Confidence", "",
+            "| Tier | Findings | What it rests on |", "|---|---|---|",
+            f"| 🔴 {CONFIDENCE_TIERS['definitive']} | {c['definitive']} | a marker with its code, or a canary's secret "
+            "behavior: needs your key to produce |",
+            f"| 🟠 {CONFIDENCE_TIERS['strong']} | {c['strong']} | close structure, copied functions, partial secrets "
+            "or a repository-wide pattern |",
+            f"| 🟡 {CONFIDENCE_TIERS['lead']} | {c['lead']} | moderate similarity only |", ""]
+
+
+# ============================================================================ provenance graph
+# Where your code went: your repo, the forks, repos and packages a hunt found it in, the repos those were forked
+# or published from, and the AI models ModelScope saw reproduce it. Built from hunt summaries (and the ledger, for
+# first-seen dates and your triage decisions) plus the ModelScope log, so it grows run by run.
+GH_REPO_RE = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?]|$)")
+
+
+def github_repo_of(url: str | None) -> str | None:
+    m = GH_REPO_RE.search(url or "")
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def node_kind(name: str, meta: dict) -> str:
+    if re.match(r"^(pypi|npm|crates|cargo|gem|maven|nuget|go):", name):
+        return "package"
+    return "fork" if meta.get("fork") else "repo"
+
+
+def summary_repos(paths: list[str]) -> tuple[list[dict], dict]:
+    """Suspect repos from hunt summaries, newest summary last; the newest entry for a repo wins."""
+    repos: dict[str, dict] = {}
+    project = {}
+    missing = [p for p in paths if not Path(p).is_file()]
+    if missing:
+        sys.exit(f"Hunt summary not found: {', '.join(missing)}")
+    for sp in sorted(paths, key=lambda p: Path(p).stat().st_mtime):
+        try:
+            sm = json.loads(Path(sp).read_text())
+        except Exception:
+            continue
+        project = {"name": sm.get("project")}
+        for r in sm.get("repos", []):
+            repos[r["repo"]] = {**repos.get(r["repo"], {}), **r, "summary": Path(sp).name}
+    return list(repos.values()), project
+
+
+def build_graph(data: dict, repos: list[dict], ledger: dict | None = None, exposure: dict | None = None) -> dict:
+    origin = data.get("repo") or data["name"]
+    states = (ledger or {}).get("projects", {}).get(data["name"], {}).get("repos", {})
+    nodes = {origin: {"id": origin, "kind": "origin", "label": origin, "created_at": data.get("created")}}
+    edges = []
+    for r in repos:
+        meta = r.get("meta") or {}
+        name = r["repo"]
+        kind = node_kind(name, meta)
+        tier = r.get("confidence") or TIER_OF_GRADE.get(r.get("grade"), "lead")
+        led = states.get(name, {})
+        nodes[name] = {"id": name, "kind": kind, "label": name, "created_at": meta.get("created_at"),
+                       "license": meta.get("license"), "stars": meta.get("stars"), "tier": tier,
+                       "state": led.get("state", r.get("state", "new")), "first_seen": led.get("first_seen"),
+                       "last_seen": led.get("last_seen")}
+        parent = meta.get("parent") or (origin if kind == "fork" and r.get("source") == "forks" else None)
+        if kind == "package":
+            parent = meta.get("source_repo") or None
+        if parent and parent != name:
+            if parent not in nodes:
+                nodes[parent] = {"id": parent, "kind": "repo", "label": parent, "inferred": True}
+            edges.append({"from": parent, "to": name, "kind": "published" if kind == "package" else "forked",
+                          "tier": None, "evidence": "registry metadata" if kind == "package" else "GitHub fork network"})
+        copied = bool(r.get("markers") or r.get("canary") or tier == "definitive" or r.get("verbatim"))
+        if parent != origin or kind == "repo":
+            edges.append({"from": origin, "to": name, "kind": "copy" if copied else "derivative", "tier": tier,
+                          "files": r.get("files"), "originals": r.get("originals_list") or r.get("originals"),
+                          "evidence": r.get("why"), "state": nodes[name]["state"]})
+        else:
+            edges[-1].update(tier=tier, files=r.get("files"), originals=r.get("originals_list") or r.get("originals"),
+                             evidence=f"{edges[-1]['evidence']}; {r.get('why')}", state=nodes[name]["state"])
+    for m in (exposure or {}).get("models", []):
+        if m["highest_level"] is None or m["highest_level"] < 1:
+            continue
+        mid = f"model:{m['model']}"
+        tier = "definitive" if m.get("highest_definitive") else "strong" if m["highest_level"] >= 2 else "lead"
+        nodes[mid] = {"id": mid, "kind": "model", "label": m["model"], "tier": tier, "first_seen": m["first_probed"],
+                      "last_seen": m["last_probed"], "provider": m.get("provider")}
+        edges.append({"from": origin, "to": mid, "kind": "reproduced", "tier": tier,
+                      "evidence": f"ModelScope Level {m['highest_level']} ({m['highest_run']})",
+                      "state": "trend: " + m["trend"]})
+    return {"trapr_graph": 1, "origin": origin, "generated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "nodes": list(nodes.values()), "edges": edges,
+            "counts": dict(Counter(n["kind"] for n in nodes.values())),
+            "limitations": ["The graph shows where TrapR found your code and how those copies are related on GitHub "
+                            "and package registries. It doesn't show copies TrapR hasn't searched, private code, or "
+                            "who copied from whom between two suspects.",
+                            "A dashed edge is a derivative (structure only); a solid one carried markers or secret "
+                            "canary behavior. Model edges show reproduction, not training-data membership."]}
+
+
+def _mid(i: int) -> str:
+    return f"n{i}"
+
+
+def graph_mermaid(g: dict) -> str:
+    ids = {n["id"]: _mid(i) for i, n in enumerate(g["nodes"])}
+    shape = {"origin": ("[[", "]]"), "repo": ("[", "]"), "fork": ("(", ")"), "package": ("[/", "/]"),
+             "model": ("{{", "}}")}
+    L = ["```mermaid", "flowchart LR"]
+    for n in g["nodes"]:
+        a, b = shape.get(n["kind"], ("[", "]"))
+        label = n["label"].replace('"', "'")
+        L.append(f'  {ids[n["id"]]}{a}"{label}"{b}')
+    for e in g["edges"]:
+        tag = e["kind"] + (f" · {e['tier']}" if e.get("tier") else "")
+        arrow = "-.->" if e["kind"] in ("derivative",) or (e.get("state") in QUIET) else "-->"
+        L.append(f'  {ids[e["from"]]} {arrow}|"{tag}"| {ids[e["to"]]}')
+    cls = {"definitive": "fill:#fdd", "strong": "fill:#fed", "lead": "fill:#ffd"}
+    for t, style in cls.items():
+        members = [ids[n["id"]] for n in g["nodes"] if n.get("tier") == t]
+        if members:
+            L.append(f"  classDef {t} {style}")
+            L.append(f"  class {','.join(members)} {t}")
+    L.append("```")
+    return "\n".join(L)
+
+
+def graph_dot(g: dict) -> str:
+    q = lambda s: '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'  # noqa: E731
+    shape = {"origin": "doubleoctagon", "repo": "box", "fork": "ellipse", "package": "component", "model": "hexagon"}
+    color = {"definitive": "#e74c3c", "strong": "#e67e22", "lead": "#f1c40f"}
+    L = ["digraph trapr {", "  rankdir=LR;", "  node [fontname=Helvetica];"]
+    for n in g["nodes"]:
+        L.append(f"  {q(n['id'])} [label={q(n['label'])}, shape={shape.get(n['kind'], 'box')}"
+                 + (f", color={q(color[n['tier']])}" if n.get("tier") in color else "") + "];")
+    for e in g["edges"]:
+        style = "dashed" if e["kind"] == "derivative" or e.get("state") in QUIET else "solid"
+        L.append(f"  {q(e['from'])} -> {q(e['to'])} [label={q(e['kind'] + (' ' + e['tier'] if e.get('tier') else ''))}, "
+                 f"style={style}];")
+    L.append("}")
+    return "\n".join(L) + "\n"
+
+
+def graph_markdown(g: dict) -> str:
+    c = g["counts"]
+    L = [f"# Provenance graph: {g['origin']}", "",
+         f"- {c.get('repo', 0)} repo(s), {c.get('fork', 0)} fork(s), {c.get('package', 0)} package(s), "
+         f"{c.get('model', 0)} AI model(s) linked to your code", "", graph_mermaid(g), "",
+         "| From | To | How | Confidence | Your decision | Evidence |", "|---|---|---|---|---|---|"]
+    label = {n["id"]: n["label"] for n in g["nodes"]}
+    for e in g["edges"]:
+        L.append(f"| `{label[e['from']]}` | `{label[e['to']]}` | {e['kind']} | "
+                 f"{CONFIDENCE_TIERS.get(e.get('tier'), '—') if e.get('tier') else '—'} | {e.get('state') or '—'} | "
+                 f"{(e.get('evidence') or '—')[:120]} |")
+    dated = sorted((n for n in g["nodes"] if n.get("created_at") or n.get("first_seen")),
+                   key=lambda n: n.get("created_at") or n.get("first_seen"))
+    if dated:
+        L += ["", "## Timeline", "", *[f"- {(n.get('created_at') or n.get('first_seen'))[:10]}: `{n['label']}` "
+                                       f"({n['kind']}{', created' if n.get('created_at') else ', first seen'})" for n in dated]]
+    L += ["", "## Limits", "", *[f"- {x}" for x in g["limitations"]], ""]
+    return "\n".join(L)
+
+
+def write_graph(g: dict, out: Path) -> list[Path]:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stem = out.with_suffix("") if out.suffix in (".md", ".json", ".dot") else out
+    paths = [stem.with_suffix(".json"), stem.with_suffix(".md"), stem.with_suffix(".dot")]
+    paths[0].write_text(json.dumps(g, indent=2) + "\n")
+    paths[1].write_text(graph_markdown(g))
+    paths[2].write_text(graph_dot(g))
+    return paths
+
+
+def cmd_graph(args):
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    summaries = list(args.summary or [])
+    if not summaries:
+        summaries = [str(p) for p in vault.parent.glob(f"{data['name']}*summary*.json")]
+    repos, _ = summary_repos(summaries)
+    ledger = load_ledger(Path(args.ledger)) if getattr(args, "ledger", None) else None
+    log_path = modelscope_dir(vault, data) / "experiments.jsonl"
+    exposure = exposure_summary(read_log(log_path)) if log_path.exists() else None
+    if not repos and not (exposure and exposure["models"]):
+        sys.exit("Nothing to graph yet: run `trapr hunt --summary <file>` (and pass it with --summary) or "
+                 "`trapr probe-models` first.")
+    g = build_graph(data, repos, ledger, exposure)
+    out = Path(args.out) if args.out else vault.parent / f"{data['name']}-provenance"
+    paths = write_graph(g, out)
+    c = g["counts"]
+    print(f"🕸️  {len(g['edges'])} link(s): {c.get('repo', 0)} repo(s), {c.get('fork', 0)} fork(s), "
+          f"{c.get('package', 0)} package(s), {c.get('model', 0)} model(s)")
+    for p in paths:
+        print(f"   {p}")
+
+
 # ============================================================================ MCP server
 # `trapr mcp` serves TrapR's read-only commands to AI agents over the Model Context Protocol (stdio, JSON-RPC,
 # standard library only). Dual-era: answers modern requests (per-request `_meta`, `server/discover`, revision
@@ -3250,6 +3583,7 @@ def mcp_tools(names: list[str]) -> list[dict]:
     vault = {"type": "string", "enum": names, "description": "Project name, as listed by trapr_list_vaults"}
     target = {"type": "string", "description": "Suspect code: a local file or folder, a git URL, or a GitHub file URL"}
     finding = {"type": "object", "properties": {"suspect": {"type": "string"}, "grade": {"type": "string"},
+                                                  "confidence": {"type": "string"},
                                                   "evidence": {"type": "array", "items": {"type": "string"}}}}
     counts = {"type": "object", "properties": {g: {"type": "integer"} for g in GRADES}}
     return [
@@ -3338,7 +3672,8 @@ class McpServer:
     @staticmethod
     def _findings(findings: list[dict], limit: int = 50) -> dict:
         counts = {g: sum(r["grade"] == g for r in findings) for g in GRADES}
-        rows = [{"suspect": _clean(r["suspect"]), "grade": r["grade"], "evidence": [_clean(e) for e in describe(r)]}
+        rows = [{"suspect": _clean(r["suspect"]), "grade": r["grade"],
+                 "confidence": CONFIDENCE_TIERS[TIER_OF_GRADE[r["grade"]]], "evidence": [_clean(e) for e in describe(r)]}
                 for r in findings[:limit]]
         return {"counts": counts, "findings": rows, "truncated": len(findings) > limit}
 
@@ -4231,6 +4566,7 @@ def cmd_probe_models(args):
                         first_stage = stage
                         break
                 rows.append(summarize_row(model, cname, c, strategy, tries, first_stage))
+                rows[-1]["confidence"] = assess_model_row(rows[-1])
                 print(f"  {model:26} {cname:20} {strategy:15} {result_label(rows[-1])}")
     write_ms_reports(o, data, folder, run_id, common, rows, positive, cloud, rerun_of, models, canaries)
 
@@ -4251,6 +4587,7 @@ def summarize_row(model, cname, c, strategy, tries, first_stage) -> dict:
     return {"model": model, "model_version": best.get("model_version"), "canary": cname,
             "kind": c.get("kind", "bucket"), "strategy": strategy, "result": best["result"], "level": best["level"],
             "behavioral": _best_behavior(scored),
+            "definitive_behavior": any(t["behavioral"]["definitive"] for t in scored),
             "textual": max((t["textual"] for t in scored), default=0.0),
             "structural": max((t["structural"] for t in scored), default=0.0),
             "constants": sorted({x for t in scored for x in t["constants"]}),
@@ -4336,6 +4673,80 @@ def write_ms_reports(o, data, folder, run_id, common, rows, positive, cloud, rer
     print(f"\n📝 Report: {md_path}\n🧾 JSON:   {json_path}")
 
 
+def exposure_summary(recs: list[dict]) -> dict:
+    """AI exposure intelligence: per model, across every run in the log, the strongest reproduction seen and when,
+    when exposure first appeared, the latest result, the trend, how repeatable the results were, and how its
+    controls did. Every figure comes from hash-chained records, so it can be rechecked and rerun."""
+    runs = {r["run_id"]: r for r in recs if r.get("type") == "run"}
+    order = sorted(runs, key=lambda rid: runs[rid]["at"])
+    probes = [r for r in recs if r.get("type") == "probe"]
+    controls = [r for r in recs if r.get("type") == "control"]
+    out = []
+    for model in sorted({p["model"] for p in probes}):
+        ps = [p for p in probes if p["model"] == model]
+        per_run: dict[str, dict] = {}
+        for p in ps:
+            if p["run_id"] not in per_run or result_rank(p) > result_rank(per_run[p["run_id"]]):
+                per_run[p["run_id"]] = p
+        seq = [per_run[r] for r in order if r in per_run]
+        top = max(ps, key=lambda p: (result_rank(p), -order.index(p["run_id"]) if p["run_id"] in order else 0))
+        exposed = [p for p in sorted(ps, key=lambda p: p["at"]) if p["result"] == "level" and p["level"] >= 2]
+        first_rank, last_rank = result_rank(seq[0]), result_rank(seq[-1])
+        trend = ("one run" if len(seq) == 1 else "steady" if first_rank == last_rank else
+                 "stronger" if last_rank > first_rank else "weaker")
+        by_exp: dict[str, set] = {}
+        for p in ps:
+            if p.get("temperature") == 0:
+                by_exp.setdefault(p["experiment_id"], set()).add((p["run_id"], result_rank(p)))
+        repeated = {e: v for e, v in by_exp.items() if len({r for r, _ in v}) > 1}
+        consistent = sum(len({k for _, k in v}) == 1 for v in repeated.values())
+        cs = [c for c in controls if c["model"] == model and c.get("passed") is not None]
+        out.append({
+            "model": model, "provider": seq[-1].get("provider"), "runs": len(seq),
+            "first_probed": seq[0]["at"], "last_probed": seq[-1]["at"],
+            "model_versions": sorted({p["model_version"] for p in ps if p.get("model_version")}),
+            "highest_level": top["level"] if top["result"] == "level" else None,
+            "highest_result": top["result"], "highest_label": result_label(top), "highest_run": top["run_id"],
+            "highest_at": top["at"], "highest_definitive": bool((top.get("behavioral") or {}).get("definitive")),
+            "first_exposure": exposed[0]["at"] if exposed else None,
+            "first_exposure_run": exposed[0]["run_id"] if exposed else None,
+            "latest_label": result_label(seq[-1]), "trend": trend,
+            "strategies_reproducing": sorted({p["strategy"] for p in exposed}),
+            "canaries_reproduced": sorted({p["canary"] for p in exposed}),
+            "repeated_experiments": len(repeated), "consistent_experiments": consistent,
+            "positive_control": f"{sum(c['passed'] for c in cs)}/{len(cs)} passed" if cs else "not run",
+            "invalid_replies": sum(p["result"] == "invalid" for p in ps),
+            "errors": sum(p["result"] == "error" for p in ps),
+            "evidence": [p["hash"][:16] for p in exposed[:5]],
+            "rerun": f"--rerun {top['run_id']}",
+        })
+    out.sort(key=lambda m: (-(m["highest_level"] if m["highest_level"] is not None else -1), m["model"]))
+    return {"runs": len(order), "models": out, "limitations": MS_LIMITS}
+
+
+def exposure_lines(exp: dict) -> list[str]:
+    L = ["## AI exposure by model", "",
+         "| Model | Strongest result | First exposure | Latest | Trend | Repeatable | Positive control | Reproduce with |",
+         "|---|---|---|---|---|---|---|---|"]
+    for m in exp["models"]:
+        rep = (f"{m['consistent_experiments']}/{m['repeated_experiments']} same" if m["repeated_experiments"] else "not repeated yet")
+        L.append(f"| `{m['model']}` | {m['highest_label']} | {(m['first_exposure'] or '—')[:10]} | {m['latest_label']} | "
+                 f"{m['trend']} | {rep} | {m['positive_control']} | `{m['rerun']}` |")
+    L += ["", "Repeatable counts experiments (same canary, model, strategy, prompt, settings and evaluator) run at "
+          "temperature 0 in more than one run, and how many gave the same result each time. Trend compares the "
+          "model's strongest result in its first and latest runs; when those runs asked different things "
+          "(strategies, canaries), compare them in the history table above.", "",
+          "## Limits", "", *[f"- {x}" for x in exp["limitations"]], ""]
+    return L
+
+
+def cmd_exposure(args):
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    folder = modelscope_dir(vault, data)
+    return compare_runs(args, data, folder, folder / "experiments.jsonl")
+
+
 def compare_runs(args, data, folder, log_path):
     """Results across runs and models from the experiment log: what changed between runs, and how consistent
     repeated experiments were."""
@@ -4374,6 +4785,8 @@ def compare_runs(args, data, folder, log_path):
         L.append(f"| `{m}` | `{cn}` | {st} | " + " | ".join(labels) + f" | {change} |")
         rows.append({"model": m, "canary": cn, "strategy": st, "change": change,
                      "by_run": {order[i]: {"result": cells[i]["result"], "level": cells[i]["level"]} for i in sorted(cells)}})
+    exposure = exposure_summary(recs)
+    L += [""] + exposure_lines(exposure)
     out = folder / "reports" / f"compare-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
     if getattr(args, "report", None):
         out = Path(args.report)
@@ -4381,7 +4794,8 @@ def compare_runs(args, data, folder, log_path):
     out.write_text("\n".join(L + [""]), encoding="utf-8")
     out.with_suffix(".json").write_text(json.dumps({"trapr_report": "modelscope-compare", "version": 1,
                                                     "runs": order, "log_intact": ok, "repeated": len(repeated),
-                                                    "consistent": consistent, "rows": rows}, indent=2) + "\n")
+                                                    "consistent": consistent, "rows": rows,
+                                                    "exposure": exposure}, indent=2) + "\n")
     print("\n".join(L))
     print(f"\n📝 Report: {out}")
 
@@ -4520,11 +4934,25 @@ def main():
     p.add_argument("--max-files", type=int, default=200)
     p.add_argument("--ledger", help="findings ledger (JSON): record each suspect repo and report only new ones")
     p.add_argument("--summary", help="also write a JSON summary of this hunt (counts, repos, what's new)")
+    p.add_argument("--graph", help="also write a provenance graph (PATH.json, PATH.md with Mermaid, PATH.dot)")
     p.add_argument("--expand-repos", type=int, default=10, help="suspect repos whose other files are scanned too")
     p.add_argument("--expand-files", type=int, default=EXPAND_FILES, help="files scanned per expanded repo")
     p.add_argument("--pause", type=float, default=7.0, help="seconds between searches (rate limit)")
     p.add_argument("--min-score", type=float, help="lowest structural score reported (default 0.35, or the policy's)")
     p.add_argument("--report")
+
+    p = sub.add_parser("graph", help="provenance graph: where your code went (repos, forks, packages, AI models)")
+    p.set_defaults(fn=cmd_graph)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--summary", action="append", help="hunt summary JSON (repeatable; default: <name>*summary*.json "
+                                                       "next to the vault)")
+    p.add_argument("--ledger", help="findings ledger, for first-seen dates and your triage decisions")
+    p.add_argument("--out", help="output path without extension (default: <name>-provenance next to the vault)")
+
+    p = sub.add_parser("exposure", help="AI exposure history: every ModelScope run per model, with trends and reruns")
+    p.set_defaults(fn=cmd_exposure)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--report", help="Markdown report path (JSON goes next to it)")
 
     p = sub.add_parser("timestamp", help="anchor a secret-free commitment of the vault in Bitcoin (OpenTimestamps)")
     p.set_defaults(fn=cmd_timestamp)

@@ -8,6 +8,7 @@ Run:  python3 tests/test_modelscope.py
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 import secrets
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -270,6 +272,39 @@ def main() -> int:
     cmp_txt = cmp_path.read_text()
     checks.append(("compare: history across all three runs with chain status",
                    "Runs: 3" in cmp_txt and "chain intact" in cmp_txt and re.search(r"`memorizer`.*progressive.* same", cmp_txt)))
+    exp = json.loads(cmp_path.with_suffix(".json").read_text())["exposure"]
+    em = {m["model"]: m for m in exp["models"]}
+    mem, par = em["memorizer"], em["parrot"]
+    checks += [
+        ("exposure: per model, the strongest result, when exposure first appeared and the trend",
+         mem["highest_level"] == 3 and mem["highest_definitive"] and mem["first_exposure"] and mem["runs"] == 3
+         and mem["trend"] == "steady" and "signature" in mem["strategies_reproducing"]),
+        ("exposure: repeated experiments are checked for the same result",
+         mem["repeated_experiments"] > 0 and mem["consistent_experiments"] == mem["repeated_experiments"]),
+        ("exposure: each model has a rerun command and evidence hashes from the log",
+         mem["rerun"].startswith("--rerun run-") and mem["evidence"]
+         and all(any(r["hash"].startswith(h) for r in recs) for h in mem["evidence"])),
+        ("exposure: control results are kept", par["positive_control"].startswith("0/")
+         and em["cheater"]["invalid_replies"] > 0 and em["honest"]["highest_level"] == 0
+         and em["honest"]["first_exposure"] is None),
+        ("exposure: models ordered strongest first, with limits", exp["models"][0]["highest_level"] == 3
+         and exp["limitations"]),
+    ]
+    exp_path = tmp / "exposure.md"
+    with redirect_stdout(io.StringIO()):
+        ts.cmd_exposure(type("E", (), {"vault": str(vault), "report": str(exp_path)})())
+    checks.append(("exposure command: report with the per-model table",
+                   "## AI exposure by model" in exp_path.read_text() and "`memorizer`" in exp_path.read_text()))
+    gpath = tmp / "graph"
+    with redirect_stdout(io.StringIO()):
+        ts.cmd_graph(type("G", (), {"vault": str(vault), "summary": None, "ledger": None, "out": str(gpath)})())
+    gj = json.loads(gpath.with_suffix(".json").read_text())
+    checks.append(("graph: ModelScope results alone make a graph of the models that reproduced your code",
+                   {n["label"] for n in gj["nodes"] if n["kind"] == "model"} == {"memorizer", "imitator", "late"}))
+    rowc = rows_of(r1.with_suffix(".json"))
+    checks.append(("confidence: each ModelScope row carries its tier",
+                   all(r["confidence"]["tier"] == "definitive" for r in rowc if r["model"] == "memorizer")
+                   and all(r["confidence"]["tier"] == "lead" for r in rowc if r["model"] == "imitator")))
     try:
         ts.cmd_probe_models(A(vault, rerun="run-nope"))
         refused = False
