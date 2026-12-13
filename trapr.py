@@ -1550,6 +1550,8 @@ def cmd_protect(args):
                "     (keep a copy next to your vault; you'll use it for hunt/verify/refresh)\n") if root in me.parents \
         else "  2. (The tool ran from outside the repo, so there's nothing to remove.)\n"
     canary_line = ", ".join("%s() in %s" % (n, c["path"]) for n, c in canaries.items()) or "—"
+    key_line = (f"\n🔑 Key:   {key_path_for(vault)}  (kept apart: hunting needs only the vault; marking and refresh "
+                "need this too)") if args.split_key else ""
     print(f"""
 ✅ Protected {name}
    • {marked} file(s) marked             ({args.marker_label}: {ptag}-…)
@@ -1557,8 +1559,7 @@ def cmd_protect(args):
    • {len(data['files'])} file(s) fingerprinted       {nfp} fingerprints ({data['ast_engine']} AST)
    • {len(data['queries'])} search queries prepared
 
-🔒 Vault: {vault}{f"""
-🔑 Key:   {key_path_for(vault)}  (kept apart: hunting needs only the vault; marking and refresh need this too)""" if args.split_key else ""}
+🔒 Vault: {vault}{key_line}
    {'⚠️  It is inside the repo, so it was added to .gitignore. Moving it out is safer.' if inside else 'Written OUTSIDE the repo, as it should be.'}""")
     if stamp_rec:
         print_stamp(stamp_rec)
