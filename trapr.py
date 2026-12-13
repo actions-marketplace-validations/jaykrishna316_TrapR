@@ -3537,9 +3537,11 @@ def cmd_graph(args):
     ledger = load_ledger(Path(args.ledger)) if getattr(args, "ledger", None) else None
     log_path = modelscope_dir(vault, data) / "experiments.jsonl"
     exposure = exposure_summary(read_log(log_path)) if log_path.exists() else None
-    if not repos and not (exposure and exposure["models"]):
+    if not summaries and not (exposure and exposure["models"]):
         sys.exit("Nothing to graph yet: run `trapr hunt --summary <file>` (and pass it with --summary) or "
                  "`trapr probe-models` first.")
+    if not repos and not (exposure and exposure["models"]):
+        print(f"No copies found yet in {len(summaries)} hunt summary file(s): the graph shows only your repo.")
     g = build_graph(data, repos, ledger, exposure)
     out = Path(args.out) if args.out else vault.parent / f"{data['name']}-provenance"
     paths = write_graph(g, out)

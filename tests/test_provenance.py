@@ -145,6 +145,15 @@ def main() -> int:
     except SystemExit:
         empty = True
     out.append(("graph command: says what to run when there's nothing to graph", empty))
+    clean = tmp / "clean-summary.json"
+    clean.write_text(json.dumps({"project": data["name"], "repos": [], "alert": []}))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        ts.cmd_graph(type("A", (), {"vault": str(vault), "summary": [str(clean)], "ledger": None,
+                                    "out": str(tmp / "clean")})())
+    cg = json.loads((tmp / "clean.json").read_text())
+    out.append(("graph command: a hunt with no copies gives a graph of just your repo, and says so",
+                not cg["edges"] and "No copies found yet" in buf.getvalue()))
 
     # ---- reports show the confidence
     rep = tmp / "r.md"
