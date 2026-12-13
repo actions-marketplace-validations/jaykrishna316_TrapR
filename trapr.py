@@ -713,10 +713,37 @@ import json, sys, signal
 try:                                   # memory cap (POSIX only; Windows relies on the process timeout)
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))      # no file can grow
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)          # ...and a write fails instead of killing the run
+    resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))      # no new processes or threads
 except Exception:
     pass
 HAS_TIMER = hasattr(signal, "setitimer")
 d = json.load(sys.stdin)
+# Modules hash-like code commonly uses, loaded now: once the guard below is on, nothing new can be read from disk.
+for _m in ("hashlib", "zlib", "binascii", "struct", "math", "functools", "itertools", "collections", "operator",
+           "typing", "re", "string", "random", "enum", "dataclasses", "abc", "numbers", "decimal", "fractions",
+           "base64", "bisect", "heapq", "copy", "datetime", "time", "unicodedata", "array", "codecs"):
+    try:
+        __import__(_m)
+    except Exception:
+        pass
+# The guard: an audit hook (it can't be removed once added) refuses files, processes, sockets, native code and
+# new imports. It is a strong second layer on top of the separate process, not a full sandbox.
+_DENY = ("open", "os.", "subprocess.", "socket.", "shutil.", "ctypes.", "_ctypes.", "sys.addaudithook",
+         "sys.setprofile", "sys.settrace", "sys.remote_exec", "sys._current_frames", "code.__new__", "marshal.",
+         "pickle.", "urllib.", "http.", "ftplib.", "smtplib.", "imaplib.", "poplib.", "nntplib.", "telnetlib.",
+         "webbrowser.", "winreg.", "msvcrt.", "_winapi.", "sqlite3.", "glob.", "pty.", "fcntl.", "mmap.",
+         "resource.", "syslog.", "tempfile.", "cpython.", "gc.get_", "builtins.input", "shelve.", "dbm.")
+_loaded = sys.modules
+def _guard(event, args):
+    if event == "import":
+        if args and args[0] in _loaded:
+            return
+        raise ImportError("blocked by the TrapR sandbox: import " + str(args[0] if args else ""))
+    if event.startswith(_DENY):
+        raise RuntimeError("blocked by the TrapR sandbox: " + event)
+sys.addaudithook(_guard)
 ns = {"__name__": "trapr_harness"}
 exec(compile(d["src"], "<suspect>", "exec"), ns)
 def _alarm(*a): raise TimeoutError()
