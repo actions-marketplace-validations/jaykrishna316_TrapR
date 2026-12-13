@@ -788,6 +788,55 @@ for name in d["names"]:
         pass
 '''
 _JS_RUNNER = r'''
+// Suspect code runs in a fresh V8 context that holds nothing of Node's: no process, require, fetch, timers or
+// Buffer, no eval or new Function, no dynamic import(). Only strings go in and only a JSON string comes out, so
+// the suspect never touches an object from this script. Node's permission model is the outer layer (no files,
+// processes, workers or native addons); this context is what keeps the network out of reach.
+const vm = require("node:vm");
+const IDENT = /^[A-Za-z_$][\w$]*$/;
+// What hash code commonly reaches for outside the language itself, written in plain JS inside the context
+// (handing in Node's own objects would hand the suspect a way back out).
+const PRELUDE = `(function () {
+  const utf8 = s => { s = String(s); const out = [];
+    for (let i = 0; i < s.length; i++) { let c = s.charCodeAt(i);
+      if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { const d = s.charCodeAt(i + 1);
+        if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } }
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | c >> 6, 0x80 | c & 63);
+      else if (c < 0x10000) out.push(0xe0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+      else out.push(0xf0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63); }
+    return new Uint8Array(out); };
+  globalThis.TextEncoder = class TextEncoder { get encoding() { return "utf-8"; } encode(s = "") { return utf8(s); } };
+  globalThis.Buffer = { from: (x) => typeof x === "string" ? utf8(x) : Uint8Array.from(x),
+                        byteLength: (x) => utf8(x).length };
+})();`;
+const BODY = `(function () {
+  const d = JSON.parse(globalThis.__trapr_in);
+  const parts = d.name.split(".");
+  let fn, self;
+  if (parts.length === 1) {
+    fn = (function () { %SRC%
+;return %NAME%; })();
+  } else {   // a method: call it on a bare instance (no constructor), or as a static
+    const C = (function () { %SRC%
+;return %NAME%; })();
+    self = Object.create(C.prototype);
+    fn = C.prototype[parts[1]] || C[parts[1]];
+    if (fn === C[parts[1]]) self = C;
+  }
+  if (typeof fn !== "function") return "{}";
+  const calls = d.mods.map(m => ["m:" + m, k => fn.call(self, k, m)]);
+  if (d.one) calls.push(["one", k => fn.call(self, k)]);
+  const forms = {};
+  for (const [form, call] of calls) {
+    try {
+      forms[form] = d.probes.map(k => { const v = call(k);
+        if (typeof v !== "number" && typeof v !== "bigint") throw 0;
+        const n = Number(v); if (!Number.isFinite(n)) throw 0; return n; });
+    } catch (e) {}
+  }
+  return JSON.stringify(forms);
+})()`;
 let data = "";
 process.stdin.on("data", c => data += c).on("end", () => {
   const d = JSON.parse(data);
@@ -798,27 +847,17 @@ process.stdin.on("data", c => data += c).on("end", () => {
   for (const name of d.names) {
     try {
       const parts = name.split(".");
-      let fn, self = undefined;
-      if (parts.length === 1) {
-        fn = new Function(src + `\n;return ${parts[0]};`)();
-      } else {   // a method: call it on a bare instance (no constructor), or as a static
-        const C = new Function(src + `\n;return ${parts[0]};`)();
-        self = Object.create(C.prototype);
-        fn = C.prototype[parts[1]] || C[parts[1]];
-        if (fn === C[parts[1]]) self = C;
-      }
-      if (typeof fn !== "function") continue;
-      const calls = d.mods.map(m => ["m:" + m, k => fn.call(self, k, m)]);
-      if (d.one) calls.push(["one", k => fn.call(self, k)]);
-      const forms = {};
-      const t0 = Date.now();
-      for (const [form, call] of calls) {
-        if (Date.now() - t0 > 2000) break;   // 2 s budget per function, like the Python runner
-        try {
-          forms[form] = d.probes.map(k => { const v = call(k);
-            if (typeof v !== "number" && typeof v !== "bigint") throw 0;
-            const n = Number(v); if (!Number.isFinite(n)) throw 0; return n; });
-        } catch (e) {}
+      if (parts.length > 2 || !parts.every(p => IDENT.test(p))) continue;
+      const ctx = vm.createContext(Object.create(null), {codeGeneration: {strings: false, wasm: false}});
+      vm.runInContext(PRELUDE, ctx, {timeout: 1000});
+      ctx.__trapr_in = JSON.stringify({name, probes: d.probes, mods: d.mods, one: d.one});
+      const code = BODY.split("%NAME%").join(parts[0]).split("%SRC%").join(src);
+      // 2 s budget per function, all forms and probes included, like the Python runner; a hang is cut off
+      const res = vm.runInContext(code, ctx, {timeout: 2000, breakOnSigint: false});
+      if (typeof res !== "string") continue;
+      const forms = JSON.parse(res);
+      for (const f of Object.keys(forms)) {
+        if (!Array.isArray(forms[f]) || !forms[f].every(n => typeof n === "number" && Number.isFinite(n))) delete forms[f];
       }
       if (Object.keys(forms).length) process.stdout.write(JSON.stringify({[name]: forms}) + "\n");
     } catch (e) {}
@@ -951,6 +990,18 @@ def node_sandbox_flags(script: Path) -> list[str]:
     return [*_NODE_FLAG, f"--allow-fs-read={script}"] if _NODE_FLAG else []
 
 
+_NODE_WARNED = False
+
+
+def _warn_no_node_sandbox() -> None:
+    global _NODE_WARNED
+    if not _NODE_WARNED:
+        _NODE_WARNED = True
+        print("⚠️  This Node.js can't sandbox code (TrapR needs Node 20 or newer), so suspect JavaScript and "
+              "TypeScript isn't run: canary behavior checks for those files are skipped. Markers, canary constants "
+              "and fingerprints still count.", file=sys.stderr, flush=True)
+
+
 def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeout: float = 30,
                 mods: list[int] | None = None, one: bool = False) -> dict:
     """Run the named functions in a sandboxed process. With `mods` left out, returns {name: [f(k, MOD)]}
@@ -965,9 +1016,13 @@ def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeou
             cmd = [sys.executable, "-I", "-c", _PY_RUNNER]
         elif lang in ("js", "ts") and shutil.which("node"):
             (Path(tmp) / "run.cjs").write_text(_JS_RUNNER)
-            # Node's permission model, where available: the suspect code can read nothing but the runner
-            # and can't write files, start processes or load native addons.
-            cmd = ["node", *node_sandbox_flags(Path(tmp) / "run.cjs"), str(Path(tmp) / "run.cjs")]
+            # Node's permission model: the suspect code can read nothing but the runner and can't write files,
+            # start processes or load native addons. Without it (Node older than 20) suspect code isn't run at all.
+            flags = node_sandbox_flags(Path(tmp) / "run.cjs")
+            if not flags:
+                _warn_no_node_sandbox()
+                return {}
+            cmd = ["node", *flags, str(Path(tmp) / "run.cjs")]
         else:
             return {}
         try:
