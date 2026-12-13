@@ -70,7 +70,7 @@ pip install git+https://github.com/jaykrishna316/TrapR      # or: pipx install g
 trapr protect --license MIT --owner "Your Name"
 ```
 
-Add `pip install tree-sitter tree-sitter-language-pack` for AST fingerprints in non-Python repos.
+Add `pip install tree-sitter "tree-sitter-language-pack<2"` for AST fingerprints in non-Python repos.
 
 One command does everything:
 
@@ -428,7 +428,7 @@ exposure --vault …                        AI exposure history per model
 timestamp    --swh                        also ask Software Heritage to archive the public repo
 ```
 
-**Dependencies:** none (Python 3.10+). Optional `pip install tree-sitter tree-sitter-language-pack` adds AST fingerprints for 18 languages and finer JavaScript parsing. Node.js is needed to run JS canary checks (without tree-sitter, top-level functions are still checked), and Node 22.6+ for TypeScript.
+**Dependencies:** none (Python 3.10+). Optional `pip install tree-sitter "tree-sitter-language-pack<2"` adds AST fingerprints for 18 languages and finer JavaScript parsing. Node.js is needed to run JS canary checks (without tree-sitter, top-level functions are still checked), and Node 22.6+ for TypeScript.
 
 ## Security model: what a copier who has read this README can do
 

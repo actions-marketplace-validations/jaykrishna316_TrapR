@@ -64,6 +64,8 @@ ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenanc
   repository visibility, so the old check let them through.
 - The release workflow and the hunt and protect actions install exact versions of their tools, the MCP publisher is
   checked against its known SHA-256 before it runs, and `SHA256SUMS` now covers the wheel and sdist too.
+- `tree-sitter-language-pack` 2.0 dropped the `get_parser` function TrapR uses, so with it installed TrapR quietly ran
+  without AST fingerprints. The `ast` extra, the docs and the actions now ask for a version below 2.
 
 **Fixes**
 - TrapR's own `.gitignore` now ignores `*.trapr-key` files too, next to the vault rule, so a split-off key can't be

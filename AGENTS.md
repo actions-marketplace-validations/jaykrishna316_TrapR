@@ -36,7 +36,7 @@ python3 "$TS_DIR/trapr.py" --version        # expect 1.0.0
 
 If the release page lists a SHA-256 for `trapr.py`, verify it (`shasum -a 256` on macOS,
 `sha256sum` on Linux) and stop if it doesn't match. Alternative: `pip install git+https://github.com/jaykrishna316/TrapR`. Optional, for better detection in non-Python repos:
-`pip install tree-sitter tree-sitter-language-pack`.
+`pip install tree-sitter "tree-sitter-language-pack<2"`.
 
 **Do not copy trapr.py into the user's repository.**
 
