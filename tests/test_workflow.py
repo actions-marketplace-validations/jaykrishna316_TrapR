@@ -58,6 +58,7 @@ def main() -> int:
                 and "key_sha256" in data and kp.exists()))
     out.append(("  the key file is private (mode 600)", (kp.stat().st_mode & 0o777) == 0o600 or os.name == "nt"))
     out.append(("  and the vault text doesn't contain it", kp.read_text().split()[-1] not in vault.read_text()))
+    out.append(("  and so is the vault (mode 600)", (vault.stat().st_mode & 0o777) == 0o600 or os.name == "nt"))
     marked = (repo / "app.py").read_text()
     r2 = ts.scan_file(marked, ".py", data)
     out.append(("hunting needs only the vault: a marked copy is still definitive", bool(r2) and r2["grade"] == "definitive"))
@@ -72,6 +73,14 @@ def main() -> int:
     r = run("refresh", "--vault", str(vault), "--repo-dir", str(repo), "--key", str(hidden / kp.name))
     out.append(("refresh with --key: marks the new file", r.returncode == 0 and data["ptag"] in (repo / "new.py").read_text()))
     out.append(("  and the vault stays split", "secret" not in ts.load_vault(vault)))
+    bak = vault.with_suffix(".md.bak")
+    out.append(("  and its backup is private too (mode 600)", bak.exists() and ((bak.stat().st_mode & 0o777) == 0o600 or os.name == "nt")))
+    vault.chmod(0o644)
+    r = run("refresh", "--vault", str(vault), "--repo-dir", str(repo), "--key", str(hidden / kp.name))
+    out.append(("refresh makes an older, world-readable vault private", r.returncode == 0 and ((vault.stat().st_mode & 0o777) == 0o600 or os.name == "nt")))
+    r = run("refresh", "--vault", str(vault), "--repo-dir", str(repo), "--key", (hidden / kp.name).read_text().split()[-1])
+    out.append(("--key with the key itself, not a file: refused, pointing to TRAPR_KEY",
+                r.returncode != 0 and "TRAPR_KEY" in (r.stderr + r.stdout)))
     keytext = (hidden / kp.name).read_text().split()[-1]
     (repo / "new2.py").write_text("def other2(a):\n    return a * 9\n")
     subprocess.run(G + ["add", "-A"], cwd=repo, check=True)
@@ -108,6 +117,12 @@ def main() -> int:
     env = {**os.environ, "TRAPR_GATE": json.dumps(ts.gate_config(data)), "GITHUB_OUTPUT": str(d / "gh2")}
     subprocess.run([sys.executable, "-c", ts.GATE_CHECK], cwd=repo, env=env, capture_output=True)
     out.append(("the inline workflow's script and gate-check agree", (d / "gh2").read_text().strip() == "missing=1"))
+
+    # ---- the hunt and protect actions refuse a repo they can't confirm is private
+    for name, path in (("hunt", HERE / "action.yml"), ("protect", HERE / "protect" / "action.yml")):
+        a = (path).read_text()
+        out.append((f"{name} action: asks GitHub whether the repo is private, and stops unless it is",
+                    "--jq .private" in a and '"$private" != "true"' in a and "GH_TOKEN: ${{ github.token }}" in a))
 
     # ---- the gate action and sync action
     ga = (HERE / "gate" / "action.yml").read_text()

@@ -1103,14 +1103,34 @@ def key_sha256(secret: bytes) -> str:
     return hashlib.sha256(secret).hexdigest()
 
 
-def write_key(path: Path, secret: bytes, name: str):
-    path.write_text(f"# TrapR signing key for {name}. Keep it private and offline; the vault doesn't need it to hunt.\n"
-                    f"# Anyone who has it can make markers that prove a file is yours.\n"
-                    f"{base64.b64encode(secret).decode()}\n")
+def write_private(path: Path, text: str) -> None:
+    """Write a file only its owner can read. A new file is made with mode 600, so it is never readable by
+    others, even for a moment; an existing one is set to 600 before it is rewritten."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+        try:
+            os.fchmod(fd, 0o600)
+        except (OSError, AttributeError):  # Windows has no fchmod and no Unix modes
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            f.write(text)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def backup_vault(vault: Path) -> Path:
+    """Copy the vault to <vault>.md.bak, kept as private as the vault itself."""
+    bak = vault.with_suffix(".md.bak")
+    write_private(bak, vault.read_text(encoding="utf-8"))
+    return bak
+
+
+def write_key(path: Path, secret: bytes, name: str):
+    write_private(path, f"# TrapR signing key for {name}. Keep it private and offline; the vault doesn't need it to hunt.\n"
+                        f"# Anyone who has it can make markers that prove a file is yours.\n"
+                        f"{base64.b64encode(secret).decode()}\n")
 
 
 def resolve_key(data: dict, vault: Path, key: str | None = None, required: bool = True) -> bytes | None:
@@ -1120,7 +1140,10 @@ def resolve_key(data: dict, vault: Path, key: str | None = None, required: bool 
         return base64.b64decode(data["secret"])
     cands = []
     if key:
-        cands.append(("--key", Path(key).read_text() if Path(key).exists() else key))
+        if not Path(key).is_file():
+            sys.exit("--key takes the path to a key file, not the key itself (a key on the command line ends up in "
+                     "your shell history and in the process list). To pass the key itself, set TRAPR_KEY.")
+        cands.append(("--key", Path(key).read_text()))
     if os.environ.get("TRAPR_KEY"):
         cands.append(("TRAPR_KEY", os.environ["TRAPR_KEY"]))
     if os.environ.get("TRAPR_KEY_FILE") and Path(os.environ["TRAPR_KEY_FILE"]).exists():
@@ -1360,7 +1383,7 @@ def write_vault(path: Path, data: dict) -> None:
     L += ["", "## 📦 Machine data", "",
           "Fingerprints, markers, canary specs and the secret key, compressed. Read by `trapr.py`; do not edit.", "",
           f"```{DATA_FENCE}", encode_data(serializable(data)), "```", ""]
-    path.write_text("\n".join(L), encoding="utf-8")
+    write_private(path, "\n".join(L))
 
 
 def serializable(data: dict) -> dict:
@@ -1659,7 +1682,7 @@ def cmd_refresh(args):
     data["own_packages"] = own_package_names(root)
     data["queries"] = build_queries(data)
     data["refreshed"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    shutil.copy(vault, vault.with_suffix(".md.bak"))
+    backup_vault(vault)
     write_vault(vault, data)
     print(f"Refreshed {vault.name}: {len(data['files'])} files fingerprinted, {added} newly marked. "
           f"Backup at {vault.with_suffix('.md.bak').name}.")
@@ -1704,7 +1727,7 @@ def cmd_mark(args):
         if spdx and spdx.get("owner"):
             data.setdefault("spdx_owner", spdx["owner"])
         data["refreshed"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-        shutil.copy(vault, vault.with_suffix(".md.bak"))
+        backup_vault(vault)
         write_vault(vault, data)
     print(f"Marked {marked} file(s) in {root.name}; vault {vault.name}: {len(new)} new file(s), "
           f"{updated} updated.")
@@ -1720,7 +1743,7 @@ def cmd_split_vault(args):
     kp = Path(args.key_out).resolve() if args.key_out else key_path_for(vault)
     if kp.exists() and not args.force:
         sys.exit(f"{kp} exists. Pass --force to overwrite it.")
-    shutil.copy(vault, vault.with_suffix(".md.bak"))
+    backup_vault(vault)
     write_key(kp, secret, data["name"])
     data["key_sha256"] = key_sha256(secret)
     data.pop("secret")
@@ -4918,7 +4941,7 @@ def main():
     p = sub.add_parser("refresh", help="re-fingerprint after code changes (same key)")
     p.set_defaults(fn=cmd_refresh)
     p.add_argument("--vault", required=True)
-    p.add_argument("--key", help="signing key file (or the key) for a vault that keeps it apart")
+    p.add_argument("--key", help="path to the signing key file, for a vault that keeps it apart (or set TRAPR_KEY / TRAPR_KEY_FILE)")
     p.add_argument("--repo-dir", default=".")
     p.add_argument("--no-markers", action="store_true", help="don't mark new files")
     p.add_argument("--include-dir", action="append", metavar="PATH", help="also protect this hidden folder (saved in the vault)")
@@ -4926,7 +4949,7 @@ def main():
     p = sub.add_parser("mark", help="mark another branch with the same key (vault entries are only added, never changed)")
     p.set_defaults(fn=cmd_mark)
     p.add_argument("--vault", required=True)
-    p.add_argument("--key", help="signing key file (or the key) for a vault that keeps it apart")
+    p.add_argument("--key", help="path to the signing key file, for a vault that keeps it apart (or set TRAPR_KEY / TRAPR_KEY_FILE)")
     p.add_argument("--repo-dir", default=".")
     p.add_argument("--license", help="SPDX license id (default: the one used at protect)")
     p.add_argument("--owner", help="copyright holder for SPDX headers")

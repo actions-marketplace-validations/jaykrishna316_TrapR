@@ -52,9 +52,16 @@ runs:
       shell: bash
       env:
         VISIBILITY: ${{ github.event.repository.visibility }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         if [ "$VISIBILITY" = "public" ]; then
           echo "::error::TrapR vaults hold secret keys. Run this action only in a PRIVATE repository."
+          exit 1
+        fi
+        # some events (schedule, workflow_dispatch from the API) carry no visibility: ask GitHub, and stop unless it says private
+        private=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private 2>/dev/null || echo unknown)
+        if [ "$private" != "true" ]; then
+          echo "::error::Could not confirm that $GITHUB_REPOSITORY is private (got: $private). Nothing was done."
           exit 1
         fi
 
