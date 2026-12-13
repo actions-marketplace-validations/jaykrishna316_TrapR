@@ -50,6 +50,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections import Counter
 from pathlib import Path
 
@@ -263,7 +264,7 @@ def ast_tokens(text: str, ext: str) -> list[str]:
                     return
                 for ch in pyast.iter_child_nodes(n):
                     walk(ch)
-            walk(pyast.parse(text))
+            walk(_py_parse(text))
             return out
     except Exception:
         pass
@@ -288,11 +289,19 @@ UNIT_MODERATE = 8     # matched fingerprints across functions of one original fi
 UNIT_STRONG = 40      # ... and for Strong (needs 2+ functions)
 
 
+
+def _py_parse(text: str):
+    """ast.parse without SyntaxWarnings: a hunt parses other people's code, and their invalid escapes are not ours."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return pyast.parse(text)
+
+
 def code_units(text: str, ext: str) -> list[str]:
     """Source of every function or method: Python via ast, brace languages by matching braces."""
     if ext == ".py":
         try:
-            tree = pyast.parse(text)
+            tree = _py_parse(text)
         except (SyntaxError, ValueError):
             return []
         return [seg for n in pyast.walk(tree) if isinstance(n, (pyast.FunctionDef, pyast.AsyncFunctionDef))
@@ -670,7 +679,7 @@ def harness(text: str, ext: str) -> tuple[str, list[str]]:
         return _js_fallback(text)
     if ext == ".py":
         try:
-            tree = pyast.parse(text)
+            tree = _py_parse(text)
             tree.body = _py_isolate(_py_safe(tree.body, names))
             return pyast.unparse(pyast.fix_missing_locations(tree)), names
         except Exception:
@@ -2675,6 +2684,13 @@ def plan_queries(queries: list[dict], limit: int, week: int) -> tuple[list[dict]
                             f"{len(fixed)} marker/canary queries + all {len(leads)} lead queries")
 
 
+def _transient(e: Exception) -> bool:
+    """A failure worth one retry: a request timeout, a server error, or a dropped connection."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code == 408 or e.code >= 500
+    return isinstance(e, (TimeoutError, urllib.error.URLError, ConnectionError))
+
+
 def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
     owners = {o.lower() for o in data["owners"]}
     own_repo = (data.get("repo") or "").lower()
@@ -2687,11 +2703,18 @@ def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
         if i:
             time.sleep(args.pause)
         url = "https://api.github.com/search/code?per_page=50&q=" + urllib.parse.quote(q["q"])
-        try:
-            res = json.loads(fetch(url, token, "application/vnd.github+json"))
-        except Exception as e:
-            log.append(f"| Code search `{q['q']}` | error: {e} |")
-            print(f"  ✗ {q['q']}: {e}")
+        res = None
+        for attempt in (1, 2):
+            try:
+                res = json.loads(fetch(url, token, "application/vnd.github+json"))
+                break
+            except Exception as e:
+                if attempt == 1 and _transient(e):           # a timeout or a 5xx: one more try keeps the coverage
+                    time.sleep(args.pause)
+                    continue
+                log.append(f"| Code search `{q['q']}` | error: {e} |")
+                print(f"  ✗ {q['q']}: {e}")
+        if res is None:
             continue
         kept = 0
         for it in res.get("items", []):

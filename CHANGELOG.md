@@ -71,6 +71,9 @@ ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenanc
 - TrapR's own `.gitignore` now ignores `*.trapr-key` files too, next to the vault rule, so a split-off key can't be
   committed to TrapR's repo by accident.
 - TrapR failed to start on Python 3.10 and 3.11 because of a nested f-string in `protect`'s summary.
+- A hunt tries a code search once more when GitHub times out or has a server error, so one slow query no
+  longer drops a canary from that week's hunt.
+- A hunt no longer prints SyntaxWarnings for invalid escapes in the code it downloads to check.
 
 ## 1.0.0 (unreleased)
 

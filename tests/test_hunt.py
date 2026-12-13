@@ -133,6 +133,28 @@ def main() -> int:
                                      "report": str(tmp / "v.md")})())
     out.append(("verify on a folder grades it as a whole", "REPO STRONG" in buf.getvalue()))
 
+    calls = {"n": 0}
+    real = ts.fetch
+
+    def flaky(url, token=None, accept=None, timeout=60):
+        if "/search/code" in url and calls["n"] == 0:
+            calls["n"] += 1
+            raise ts.urllib.error.HTTPError(url, 408, "Request Timeout", {}, None)
+        return real(url, token, accept, timeout)
+
+    ts.fetch = flaky
+    sm5, _ = hunt()
+    ts.fetch = real
+    out.append(("a search that times out is tried once more",
+                calls["n"] == 1 and any(r["repo"] == "mallory/spread" for r in sm5["repos"])))
+
+    import warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        units = ts.code_units("def f():\n    return '\\m'\n", ".py")
+    out.append(("someone else's invalid escapes give no SyntaxWarning",
+                len(units) == 1 and not any(issubclass(c.category, SyntaxWarning) for c in caught)))
+
     for name, ok in out:
         print(f"  {'ok  ' if ok else 'FAIL'} {name}")
     bad = [n for n, ok in out if not ok]
