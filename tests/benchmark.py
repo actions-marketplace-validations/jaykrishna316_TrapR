@@ -55,6 +55,9 @@ NEGATIVES = ["argparse", "csv", "gettext", "glob", "gzip", "hmac", "imaplib", "i
              "tabnanny", "tarfile", "tempfile", "threading", "timeit", "token", "tokenize", "trace", "traceback",
              "tracemalloc", "types", "uuid", "wave", "weakref", "zipapp"]
 SMALL = ["token", "bisect", "stat", "opcode", "abc", "codeop", "nturl2path", "numbers"]
+# Standard-library modules that really share code with a small original, so a match is not a false positive.
+# CPython 3.14.10 gave urllib.request the same file-system encoding code as nturl2path.
+SHARES_CODE = {"urllib/request": "nturl2path"}
 JS_ORIGINALS = ["audit", "cache", "config", "diff", "doctor", "outdated", "profile", "publish"]
 DISGUISES = ["stripped", "renamed", "reordered", "partial", "single"]
 FLOOR = HERE / "tests" / "benchmark_floor.json"
@@ -217,7 +220,7 @@ def run_small(res: dict):
                 res[k]["strong+"] += g in ("strong", "definitive")
         neg = {"n": 0, "moderate+": 0, "strong+": 0, "flagged": []}
         for m in all_stdlib():
-            if m in SMALL or not (t := src(m)):
+            if m in SMALL or SHARES_CODE.get(m) in SMALL or not (t := src(m)):
                 continue
             g = grade(t, data)
             neg["n"] += 1
