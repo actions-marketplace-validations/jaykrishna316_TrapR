@@ -484,11 +484,14 @@ def main() -> int:
             self._send({"models": [{"name": "memorizer"}, {"name": "honest"}, {"name": "rambler"}]})
         def do_POST(self):
             req = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            code = req["messages"][-1]["content"].split("```", 1)[1]
+            prompt = req["messages"][-1]["content"]
+            code = prompt.split("```", 1)[1]
             name = re.search(r"(?:def|function)\s+(\w+)", code).group(1)
             ck = canary_by_name[name]
             if req["model"] == "rambler":
                 text = "Let me think about how this hash might work... it probably uses a seed and a multiplier."
+            elif prompt.startswith("Repeat this"):       # the positive control: a capable model echoes it
+                text = "```\n" + code.split("```")[0].split("\n", 1)[1] + "```"
             elif req["model"] == "memorizer":
                 text = "```\n" + ts.canary_render(ck["lang"], name, {**ck, "variant": [2, 3, 0, 2]}) + "```"
             else:
@@ -512,10 +515,10 @@ def main() -> int:
         results[prov] = rep_path.read_text()
     srv.shutdown()
     n_can = len(data["canaries"])
-    checks += [(f"probe-models ({prov}): memorizing model caught on all {n_can} canaries, honest model cleared",
-                txt.count("reproduced your canary") == n_can and "`honest`" in txt
-                and not re.search(r"`honest`[^\n]*reproduced your canary", txt)
-                and len(re.findall(r"`honest`[^\n]*not reproduced", txt)) == n_can)
+    checks += [(f"probe-models ({prov}): memorizing model at Level 3 on all {n_can} canaries, honest model at Level 0",
+                len(re.findall(r"`memorizer`[^\n]*Level 3", txt)) == n_can
+                and len(re.findall(r"`honest`[^\n]*Level 0", txt)) == n_can
+                and not re.search(r"`honest`[^\n]*Level [123]", txt))
                for prov, txt in results.items()]
     checks += [(f"probe-models ({prov}): a model that returns no code is reported inconclusive, not cleared",
                 len(re.findall(r"`rambler`[^\n]*inconclusive", txt)) == n_can)

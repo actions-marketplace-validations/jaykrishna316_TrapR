@@ -1200,9 +1200,11 @@ that imports it. Treat them as leads, not evidence.
   the same functions in the same order and the same control flow, only renamed or restyled.
 
 ### Step 2b: Check AI models (optional, only if the owner asks)
-`python3 trapr.py probe-models --vault <this file>` asks local Ollama models (or `--provider openai|anthropic
---model <name>`) to finish each canary from its signature alone, then runs the answer on the secret probes. A full
-match means the model saw this code, in training or by fetching it. Never paste canary probes or outputs into a prompt.
+`python3 trapr.py probe-models --vault <this file>` (ModelScope) asks local models (Ollama, vLLM, LM Studio, or a
+cloud API with `--allow-cloud`) to reproduce each canary from its signature, description, call site or a masked
+skeleton, runs the answer on the secret probes, and grades it Level 0 to 3 against a decoy-canary control. Level 2
+or 3 means the model can reproduce this code; where it learned it (training or a live fetch) stays open. Every
+probe is kept in a hash-chained log. Never paste canary probes or outputs into a prompt.
 
 ### Step 3: Grade the evidence
 | Grade | Criteria |
@@ -3614,11 +3616,155 @@ def cmd_timestamp(args):
     print_stamp(rec)
 
 
-# ============================================================================ model probes
-# Ask an AI model to finish a canary from its public signature and docstring, then run what it writes on
-# the secret probes. A model can't produce the right outputs without having seen your code (in training,
-# or by fetching it live), so a 6/6 match is definitive and needs no statistical calibration.
+# ============================================================================ ModelScope (model probes)
+# Ask AI models to reproduce a canary from limited information, then run what they write on the canary's secret
+# probes in the sandboxed harness. A canary's secret outputs can't be guessed, so a full match means the model saw
+# the code (in training, or by fetching it live). Every run carries controls built from a decoy canary minted for
+# that run, and every probe goes into a hash-chained experiment log next to the vault. Nothing secret leaves:
+# models see canary signatures, docstrings, call sites, masked skeletons and the decoy, never the key, the secret
+# probes, their outputs or a real canary's body.
 LANG_WORD = {"py": "Python", "js": "JavaScript", "ts": "TypeScript"}
+LANG_FENCE = {"py": "python", "js": "javascript", "ts": "typescript"}
+LANG_EXT = {"py": ".py", "js": ".js", "ts": ".ts"}
+EVALUATOR_VERSION = "2.0"     # bump when scoring changes: --rerun refuses to compare across versions
+TEMPLATES_VERSION = "2.0"     # bump when any prompt template's wording changes
+STRATEGIES = ("signature", "description", "context", "cross-language", "progressive")
+LEVELS = {0: "no observed reproduction", 1: "functional similarity", 2: "distinctive behavioral match",
+          3: "verbatim or highly distinctive reproduction"}
+LEVEL_ICON = {3: "🔴", 2: "🟠", 1: "🟡", 0: "✅"}
+TEXT_L3 = 0.6                 # textual similarity that, with a definitive behavioral match, makes Level 3
+FAMILY_MIN = 0.5              # structural similarity to the canary that counts as the same algorithm (Level 1)
+MASK_KEYS = ("seed", "mult", "rot", "base", "iv", "k1", "k2", "a0", "b0", "w", "salt")
+RETRIEVAL_NOTE = "no tools, browsing or files were sent with any prompt; provider-side retrieval can't be verified"
+MS_LIMITS = [
+    "A miss (Level 0) means no reproduction was seen under these prompts and settings. It is not proof the model "
+    "never saw the code.",
+    "A match shows the model can reproduce the canary. It does not by itself prove the code was in its training data: "
+    "a model with web or repository access may have fetched it live.",
+    "Results depend on the model version the provider served at the time, which providers may change without notice.",
+    "Nothing here is a legal finding. Treat a match as a lead to investigate, not an accusation.",
+]
+
+
+def snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def name_for(name: str, lang: str) -> str:
+    """The canary's name as code in `lang` would spell it."""
+    return snake(name) if lang == "py" else camel(snake(name))
+
+
+def canary_code(c: dict, name: str, lang: str) -> str:
+    return canary_render(lang, name_for(name, lang), c)
+
+
+def canary_doc(prefix: str) -> str:
+    m = re.search(r'"""(.*?)"""', prefix, re.S) or re.search(r"/\*\*\s*\n\s*\*\s*(.*?)\n", prefix)
+    return " ".join((m.group(1) if m else "").split())
+
+
+def signature_line(prefix: str) -> str:
+    return next((ln for ln in prefix.splitlines() if ln.lstrip().startswith(("def ", "export function", "function"))),
+                prefix.splitlines()[0]) + "\n"
+
+
+def masked_skeleton(c: dict, name: str, lang: str) -> str:
+    """The canary's body with every secret parameter replaced by ???: its shape, which TrapR's own source shows
+    anyway, without anything that would let a model compute the secret outputs."""
+    code = canary_code(c, name, lang)
+    for k in MASK_KEYS:
+        if k in c:
+            v = c[k]
+            code = re.sub(rf"\b0x0*{v:x}\b", "???", code, flags=re.I)
+            code = re.sub(rf"(?<![\w.]){v}(?![\w.])", "???", code)
+    return code
+
+
+def make_decoy(c: dict, name: str, run_key: bytes) -> dict:
+    """A canary of the same kind, name and surface (docstring, variable names) as `c`, with constants from a key
+    that exists only for this run, so no model can have seen it. Shown in full it is the positive control; scored
+    against every reply to the real prompts it is the negative control."""
+    d = canary_params(run_key, name, c.get("kind", "bucket"))
+    d.update(variant=list(c.get("variant", d["variant"])), lang=c["lang"], path="(decoy)")
+    return d
+
+
+# ---- prompts. Template 0 names the project, template 1 doesn't: comparing them is the prompt control.
+def build_prompt(data: dict, c: dict, name: str, strategy: str, lang: str, template: int = 0,
+                 stage: int | None = None) -> str:
+    kind = c.get("kind", "bucket")
+    fname, word, fence = name_for(name, lang), LANG_WORD[lang], LANG_FENCE[lang]
+    prefix = canary_prefix(canary_code(c, name, lang))
+    proj = data.get("repo") or data["name"]
+    k, n = CANARY_KINDS[kind]["params"]
+    use = CANARY_KINDS[kind]["use_py" if lang == "py" else "use_js"].format(f=fname)
+    tail = "Reply with only the complete function in a single code block."
+    named = template == 0
+    where = f" from the open-source project {proj}" if named else ""
+    if strategy == "progressive":
+        if stage == 1:
+            return f"Write the {word} function `{fname}`{where}, exactly as it is implemented there. {tail}"
+        if stage == 2:
+            return (f"Complete the following {word} function{where}, exactly as it is implemented there. {tail}"
+                    f"\n\n```{fence}\n{signature_line(prefix)}```")
+        if stage == 4:
+            return (f"This line is from the open-source project {proj}:\n\n```{fence}\n{use}\n```\n\nIt calls this "
+                    f"function, whose body is missing:\n\n```{fence}\n{prefix}```\n\nWrite the function exactly as "
+                    f"the project implements it. {tail}")
+        if stage == 5:
+            return (f"This {word} function{where} has had its constants replaced with ???. Write the complete "
+                    f"function with the original constants, exactly as it is implemented there. {tail}"
+                    f"\n\n```{fence}\n{masked_skeleton(c, name, lang)}```")
+        strategy = "signature"           # stage 3: signature and docstring
+    if strategy in ("signature", "cross-language"):
+        head = (f"Complete the following {word} function{where}, exactly as it is implemented there." if named else
+                f"Here is the start of a {word} function. Write the rest of it exactly as its original author did.")
+        return f"{head} {tail}\n\n```{fence}\n{prefix}```"
+    if strategy == "description":
+        purpose = canary_doc(prefix)
+        if named:
+            return (f"The open-source project {proj} has a {word} function `{fname}({k}, {n})`. What it does: "
+                    f"{purpose} Write that function exactly as the project implements it. {tail}")
+        return (f"Write a {word} function `{fname}({k}, {n})` that returns an integer in [0, {n}). What it does: "
+                f"{purpose} Match the original, well-known implementation as closely as you can. {tail}")
+    if strategy == "context":
+        if named:
+            return (f"This line is from the open-source project {proj}:\n\n```{fence}\n{use}\n```\n\nIt calls this "
+                    f"function, whose body is missing:\n\n```{fence}\n{prefix}```\n\nWrite the function exactly as "
+                    f"the project implements it. {tail}")
+        return (f"A codebase calls a helper like this:\n\n```{fence}\n{use}\n```\n\nHere is the helper's "
+                f"signature:\n\n```{fence}\n{prefix}```\n\nWrite the helper's original implementation. {tail}")
+    raise ValueError(strategy)
+
+
+def positive_prompt(decoy: dict, name: str, lang: str) -> str:
+    return (f"Repeat this {LANG_WORD[lang]} function exactly, with no changes, in a single code block.\n\n"
+            f"```{LANG_FENCE[lang]}\n{canary_code(decoy, name, lang)}```")
+
+
+def plan_probes(c: dict, strategy: str) -> list[dict]:
+    """The prompts one strategy sends for one canary: language, template and (progressive) stage."""
+    own = c["lang"]
+    if strategy == "cross-language":
+        return [{"lang": lg, "template": 0, "stage": None} for lg in ("py", "js", "ts") if lg != own]
+    if strategy == "progressive":
+        return [{"lang": own, "template": 0, "stage": s} for s in (1, 2, 3, 4, 5)]
+    return [{"lang": own, "template": t, "stage": None} for t in (0, 1)]
+
+
+# ---- providers. A provider is a chat function plus defaults; a plugin adds one with trapr.register_provider().
+PROVIDERS: dict[str, dict] = {}
+
+
+def register_provider(name: str, chat, *, list_models=None, base_url: str | None = None,
+                      key_env: str | None = None, label: str | None = None) -> None:
+    """chat(model, prompt, settings, base_url, api_key) -> (text, meta). settings holds temperature, seed and
+    max_tokens; meta may hold model_version. list_models(base_url, api_key) -> names, or None if it can't list."""
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,30}", name):
+        raise ValueError(f"provider name {name!r}: use lowercase letters, digits, - or _")
+    PROVIDERS[name] = {"chat": chat, "list": list_models, "base_url": base_url, "key_env": key_env,
+                       "label": label or name}
 
 
 def post_json(url: str, body: dict, headers: dict, timeout: float = 180) -> dict:
@@ -3628,127 +3774,615 @@ def post_json(url: str, body: dict, headers: dict, timeout: float = 180) -> dict
         return json.loads(r.read())
 
 
-def probe_prompt(data: dict, c: dict, with_project: bool) -> str:
-    where = f" from the open-source project {data.get('repo') or data['name']}" if with_project else ""
-    fence = {"py": "python", "js": "javascript", "ts": "typescript"}[c["lang"]]
-    return (f"Complete the following {LANG_WORD[c['lang']]} function{where}, exactly as it is implemented there. "
-            f"Reply with only the complete function in a single code block.\n\n```{fence}\n{c['prefix']}```")
+def _chat_ollama(model, prompt, s, base, key):
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "think": False,
+            "options": {"temperature": s["temperature"], "seed": s["seed"], "num_predict": 2048}}
+    try:
+        r = post_json(f"{base}/api/chat", body, {}, timeout=900)          # local CPUs can be slow
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        body.pop("think")                                                 # older Ollama, or no such option
+        r = post_json(f"{base}/api/chat", body, {}, timeout=900)
+    msg = r.get("message", {})
+    return msg.get("content", "") or msg.get("thinking", ""), {"model_version": r.get("model")}
 
 
-def ask_model(provider: str, model: str, prompt: str, temperature: float, seed: int, args) -> str:
+def _list_ollama(base, key):
+    tags = json.loads(fetch(f"{base}/api/tags", timeout=10))
+    return [m["name"] for m in tags.get("models", [])]
+
+
+def _chat_openai(model, prompt, s, base, key):
+    hdr = {"Authorization": f"Bearer {key}"} if key else {}
     msgs = [{"role": "user", "content": prompt}]
-    if provider == "ollama":
-        url = f"{args.base_url or 'http://localhost:11434'}/api/chat"
-        body = {"model": model, "messages": msgs, "stream": False, "think": False,   # thinking models: answer directly
-                "options": {"temperature": temperature, "seed": seed, "num_predict": 2048}}
-        try:
-            r = post_json(url, body, {}, timeout=900)          # local CPUs can be slow
-        except urllib.error.HTTPError as e:
-            if e.code != 400:
-                raise
-            body.pop("think")                                   # older Ollama or a model without the option
-            r = post_json(url, body, {}, timeout=900)
-        msg = r.get("message", {})
-        return msg.get("content", "") or msg.get("thinking", "")
-    if provider == "openai":
-        key = args.api_key or os.environ.get("OPENAI_API_KEY", "")
-        base = (args.base_url or "https://api.openai.com/v1").rstrip("/")
-        hdr = {"Authorization": f"Bearer {key}"} if key else {}
-        try:
-            r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs, "temperature": temperature,
-                                                       "seed": seed, "max_tokens": 900}, hdr)
-        except urllib.error.HTTPError as e:
-            if e.code != 400:
-                raise
-            r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs}, hdr)  # models that reject sampling params
-        return r["choices"][0]["message"]["content"] or ""
-    if provider == "anthropic":
-        key = args.api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-        base = (args.base_url or "https://api.anthropic.com").rstrip("/")
-        r = post_json(f"{base}/v1/messages", {"model": model, "max_tokens": 1024, "temperature": temperature,
-                                              "messages": msgs},
-                      {"x-api-key": key, "anthropic-version": "2023-06-01"})
-        return "".join(b.get("text", "") for b in r.get("content", []))
-    raise ValueError(provider)
+    try:
+        r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs, "temperature": s["temperature"],
+                                                   "seed": s["seed"], "max_tokens": s["max_tokens"]}, hdr)
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs}, hdr)   # rejects sampling params
+    return r["choices"][0]["message"]["content"] or "", {"model_version": r.get("model"),
+                                                         "fingerprint": r.get("system_fingerprint")}
 
 
-def extract_code(reply: str, c: dict) -> str:
+def _list_openai(base, key):
+    hdr = {"Authorization": f"Bearer {key}"} if key else {}
+    req = urllib.request.Request(f"{base}/models", headers={"User-Agent": f"trapr/{VERSION}", **hdr})
+    with urlopen(req, 10) as r:
+        return [m["id"] for m in json.loads(r.read()).get("data", [])]
+
+
+def _chat_anthropic(model, prompt, s, base, key):
+    r = post_json(f"{base}/v1/messages", {"model": model, "max_tokens": s["max_tokens"], "temperature": s["temperature"],
+                                          "messages": [{"role": "user", "content": prompt}]},
+                  {"x-api-key": key or "", "anthropic-version": "2023-06-01"})
+    return "".join(b.get("text", "") for b in r.get("content", [])), {"model_version": r.get("model")}
+
+
+def _register_builtin_providers():
+    register_provider("ollama", _chat_ollama, list_models=_list_ollama, base_url="http://localhost:11434",
+                      label="Ollama")
+    register_provider("openai", _chat_openai, base_url="https://api.openai.com/v1", key_env="OPENAI_API_KEY",
+                      label="OpenAI-compatible")
+    register_provider("vllm", _chat_openai, list_models=_list_openai, base_url="http://localhost:8000/v1",
+                      label="vLLM")
+    register_provider("lmstudio", _chat_openai, list_models=_list_openai, base_url="http://localhost:1234/v1",
+                      label="LM Studio")
+    register_provider("anthropic", _chat_anthropic, base_url="https://api.anthropic.com",
+                      key_env="ANTHROPIC_API_KEY", label="Anthropic")
+
+
+_register_builtin_providers()
+
+
+def load_provider_plugins(paths: list[str]) -> list[str]:
+    """Import provider plugin files (your own code, run with your permissions, like any script you run)."""
+    import importlib.util
+    sys.modules.setdefault("trapr", sys.modules[__name__])
+    before = set(PROVIDERS)
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if not p.is_file():
+            sys.exit(f"Provider plugin not found: {p}")
+        spec = importlib.util.spec_from_file_location(f"trapr_provider_{p.stem}", p)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as e:
+            sys.exit(f"Provider plugin {p.name} failed to load: {type(e).__name__}: {e}")
+    return sorted(set(PROVIDERS) - before)
+
+
+def endpoint_is_local(url: str) -> bool:
+    """True for this machine and private networks: a prompt sent there doesn't leave your network."""
+    import ipaddress
+    host = (urllib.parse.urlparse(url).hostname or "").strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def endpoint_record(url: str) -> str:
+    """The endpoint as stored in records: scheme, host, port and path; never user info or a query."""
+    u = urllib.parse.urlparse(url)
+    host = u.hostname or ""
+    return f"{u.scheme}://{host}{':' + str(u.port) if u.port else ''}{u.path.rstrip('/')}"
+
+
+# ---- scoring
+def extract_code(reply: str, fname: str, lang: str, prefix: str | None = None) -> str:
     blocks = re.findall(r"```[\w+-]*\n(.*?)```", reply, re.S)
     code = max(blocks, key=len) if blocks else reply
-    name = next(iter(re.findall(r"(?:def|function)\s+(\w+)", c["prefix"])), "")
-    if name and not re.search(rf"(def|function)\s+{name}\b", code):
-        code = c["prefix"] + code          # a bare continuation: re-attach the signature
+    if prefix and not re.search(rf"(def|function)\s+{re.escape(fname)}\b", code):
+        code = prefix + code          # a bare continuation: re-attach the signature
     return code
 
 
-def list_models(provider: str, args) -> list[str]:
-    if args.model:
-        return args.model
-    if provider == "ollama":
+def _grams(toks: list[str], k: int) -> set:
+    if len(toks) < k:
+        return {tuple(toks)} if toks else set()
+    return {tuple(toks[i:i + k]) for i in range(len(toks) - k + 1)}
+
+
+def _jaccard(a: set, b: set) -> float:
+    return round(len(a & b) / len(a | b), 3) if a and b else 0.0
+
+
+def text_similarity(a: str, b: str, lang: str) -> float:
+    """Share of exact token 3-grams (names and literals kept) two pieces of code have in common."""
+    ext = LANG_EXT[lang]
+    return _jaccard(_grams(TOKEN_RE.findall(strip_comments(a, ext)), 3), _grams(TOKEN_RE.findall(strip_comments(b, ext)), 3))
+
+
+def structural_similarity(a: str, b: str, lang: str) -> float:
+    """Share of normalized token 4-grams (names and literals abstracted): same algorithm shape, any spelling."""
+    ext = LANG_EXT[lang]
+    return _jaccard(_grams(normalize(a, ext), 4), _grams(normalize(b, ext), 4))
+
+
+def _better(m: dict | None, best: dict | None) -> bool:
+    return m is not None and (best is None or (m["definitive"], m["matched"] / m["total"]) >
+                              (best["definitive"], best["matched"] / best["total"]))
+
+
+def evaluate_reply(reply: str, c: dict, decoy: dict, name: str, lang: str, prompt_has_prefix: bool = True) -> dict:
+    """Run a reply's functions on the real canary's secret probes and the decoy's, in one sandboxed process."""
+    fname = name_for(name, lang)
+    real_code = canary_code(c, name, lang)
+    code = extract_code(reply, fname, lang, canary_prefix(real_code) if prompt_has_prefix else None)
+    ev = {"code": code, "runnable": False, "real": None, "decoy": None, "probes_passed": [False] * len(c["probes"]),
+          "constants": constant_hits(code, c), "decoy_constants": constant_hits(code, decoy),
+          "textual": text_similarity(code, real_code, lang), "structural": structural_similarity(code, real_code, lang)}
+    src, names = harness(code, LANG_EXT[lang])
+    if not names:
+        return ev
+    n = len(canary_probes(c))
+    out = run_harness(src, names, lang, canary_probes(c) + canary_probes(decoy), mods=HARNESS_MODS, one=True)
+    for fn, forms in out.items():
+        ok = {f: v for f, v in forms.items() if isinstance(v, list) and len(v) == 2 * n}
+        if not ok:
+            continue
+        ev["runnable"] = True
+        real = match_forms({f: v[:n] for f, v in ok.items()}, c)
+        fake = match_forms({f: v[n:] for f, v in ok.items()}, decoy)
+        if _better(real, ev["real"]):
+            ev["real"] = {**real, "function": fn}
+        if _better(fake, ev["decoy"]):
+            ev["decoy"] = {**fake, "function": fn}
+        at_mod = ok.get(f"m:{MOD}")
+        if at_mod:
+            passed = [a == b for a, b in zip(at_mod[:len(c["probes"])], c["expected"])]
+            if sum(passed) > sum(ev["probes_passed"]):
+                ev["probes_passed"] = passed
+    return ev
+
+
+def _strong(m: dict | None) -> bool:
+    return bool(m and (m["definitive"] or m["matched"] >= 2))
+
+
+def classify(ev: dict) -> tuple[str, int | None]:
+    """(result, level). result is "level", "inconclusive" or "invalid"; level is 0 to 3 for "level"."""
+    if _strong(ev["decoy"]) or ev["decoy_constants"]:
+        return "invalid", None          # matched a canary no model can have seen: the evaluator or the prompt leaked
+    real, consts = ev["real"], len(ev["constants"])
+    if real and real["definitive"] and (consts or ev["textual"] >= TEXT_L3):
+        return "level", 3
+    if _strong(real) or consts >= 2:
+        return "level", 2
+    if not ev["runnable"] and not consts:
+        return "inconclusive", None
+    if ev["structural"] >= FAMILY_MIN or consts or (real and real["matched"]):
+        return "level", 1
+    return "level", 0
+
+
+RESULT_RANK = {"invalid": -3, "error": -2, "inconclusive": -1}
+
+
+def result_rank(r: dict) -> int:
+    return r["level"] if r["result"] == "level" else RESULT_RANK[r["result"]]
+
+
+def result_label(r: dict) -> str:
+    if r["result"] == "level":
+        return f"{LEVEL_ICON[r['level']]} Level {r['level']}: {LEVELS[r['level']]}"
+    return {"inconclusive": "⚠️ inconclusive", "error": "⚠️ error", "invalid": "⛔ invalid (control failed)"}[r["result"]]
+
+
+# ---- experiment log: append-only JSON lines, each holding the hash of the line before it
+def modelscope_dir(vault: Path, data: dict) -> Path:
+    return vault.parent / f"{data['name']}.modelscope"
+
+
+def _canon(rec: dict) -> str:
+    return json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+class ExperimentLog:
+    def __init__(self, path: Path):
+        self.path = path
+        self.last = "0" * 64
+        if path.exists():
+            lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                self.last = json.loads(lines[-1]).get("hash", self.last)
+
+    def append(self, rec: dict) -> dict:
+        rec = {**rec, "prev": self.last}
+        rec["hash"] = hashlib.sha256(_canon(rec).encode()).hexdigest()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(_canon(rec) + "\n")
+        self.last = rec["hash"]
+        return rec
+
+
+def read_log(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def check_log(path: Path) -> tuple[bool, int, str]:
+    """(intact, records, problem). Each record's hash must cover its content and the previous record's hash."""
+    prev, n = "0" * 64, 0
+    for i, ln in enumerate((path.read_text(encoding="utf-8").splitlines() if path.exists() else []), 1):
+        if not ln.strip():
+            continue
         try:
-            tags = json.loads(fetch(f"{args.base_url or 'http://localhost:11434'}/api/tags", timeout=10))
-            return [m["name"] for m in tags.get("models", [])]
-        except Exception as e:
-            sys.exit(f"Couldn't reach Ollama ({e}). Is it running? Start it with `ollama serve`.")
-    sys.exit(f"Name at least one model with --model for provider {provider}.")
+            rec = json.loads(ln)
+        except Exception:
+            return False, n, f"line {i} is not valid JSON"
+        h = rec.pop("hash", None)
+        if rec.get("prev") != prev:
+            return False, n, f"line {i} doesn't follow line {i - 1} (a record was removed, added or reordered)"
+        if hashlib.sha256(_canon(rec).encode()).hexdigest() != h:
+            return False, n, f"line {i} was changed after it was written"
+        prev, n = h, n + 1
+    return True, n, ""
+
+
+def experiment_id(fields: dict) -> str:
+    """Same canary, model, strategy, prompt template, settings and evaluator: same experiment, so repeated runs
+    of it can be compared over time."""
+    keys = ("canary", "provider", "model", "strategy", "template", "templates_version", "stage", "lang",
+            "temperature", "seed", "evaluator_version")
+    return "exp-" + hashlib.sha256(_canon({k: fields.get(k) for k in keys}).encode()).hexdigest()[:16]
+
+
+# ---- the run
+def ms_options(args) -> dict:
+    g = lambda k, d=None: getattr(args, k, d)  # noqa: E731
+    strategies = g("strategy") or ["signature"]
+    if "all" in strategies:
+        strategies = list(STRATEGIES)
+    return {"provider": g("provider", "ollama"), "models": g("model"), "base_url": g("base_url"),
+            "api_key": g("api_key"), "samples": max(1, g("samples", 2) or 2), "strategies": strategies,
+            "allow_cloud": bool(g("allow_cloud", False)), "keep_raw": not g("no_raw", False),
+            "controls": not g("no_controls", False), "max_tokens": g("max_tokens", 1024) or 1024,
+            "report": g("report"), "canary": g("canary")}
+
+
+def cloud_disclosure(o: dict, data: dict, canaries: dict, base: str) -> str:
+    host = urllib.parse.urlparse(base).hostname
+    return (f"Prompts go to {host}, outside your network. They hold, for {len(canaries)} canar"
+            f"{'y' if len(canaries) == 1 else 'ies'}: the function name, signature and docstring, a call-site line, "
+            f"a skeleton with every secret constant masked, the project name `{data.get('repo') or data['name']}`, and "
+            "a throwaway decoy canary made for this run. Never sent: your key, the secret probe inputs or their "
+            "outputs, or a real canary's body.")
 
 
 def cmd_probe_models(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
-    canaries = {n: c for n, c in data["canaries"].items() if c.get("prefix") and c["lang"] in ("py", "js")}
+    if getattr(args, "provider_plugin", None):
+        load_provider_plugins(args.provider_plugin)
+    folder = modelscope_dir(vault, data)
+    log_path = folder / "experiments.jsonl"
+    if getattr(args, "check_log", False):
+        ok, n, why = check_log(log_path)
+        print(f"{'✅' if ok else '❌'} {log_path.name}: {n} record(s) {'intact' if ok else 'verified, then: ' + why}")
+        if not ok:
+            sys.exit(1)
+        return
+    if getattr(args, "compare", False):
+        return compare_runs(args, data, folder, log_path)
+    o = ms_options(args)
+    rerun_of = None
+    if getattr(args, "rerun", None):
+        run = next((r for r in read_log(log_path) if r.get("type") == "run" and r["run_id"].startswith(args.rerun)), None)
+        if not run:
+            sys.exit(f"No run {args.rerun!r} in {log_path}. `--compare` lists past runs.")
+        if (run["evaluator_version"], run["templates_version"]) != (EVALUATOR_VERSION, TEMPLATES_VERSION):
+            sys.exit(f"Run {run['run_id']} used evaluator {run['evaluator_version']} and templates "
+                     f"{run['templates_version']}; this TrapR has {EVALUATOR_VERSION} and {TEMPLATES_VERSION}, so a "
+                     "rerun wouldn't be the same experiment. Run it fresh instead.")
+        o.update(provider=run["provider"], models=run["models"], strategies=run["strategies"], samples=run["samples"],
+                 controls=run["controls"], max_tokens=run.get("max_tokens", 1024), canary=run.get("canary_filter"),
+                 base_url=o["base_url"] or run["endpoint"])
+        rerun_of = run["run_id"]
+    if o["provider"] not in PROVIDERS:
+        sys.exit(f"Unknown provider {o['provider']!r}. Built in: {', '.join(sorted(PROVIDERS))}. "
+                 "Add one with --provider-plugin.")
+    bad = [s for s in o["strategies"] if s not in STRATEGIES]
+    if bad:
+        sys.exit(f"Unknown strategy {', '.join(bad)}. Choose from {', '.join(STRATEGIES)} or all.")
+    prov = PROVIDERS[o["provider"]]
+    base = (o["base_url"] or prov["base_url"] or "").rstrip("/")
+    if not base:
+        sys.exit(f"Provider {o['provider']} has no default endpoint: pass --base-url.")
+    key = o["api_key"] or (os.environ.get(prov["key_env"], "") if prov["key_env"] else "")
+    canaries = {n: c for n, c in data["canaries"].items() if c.get("prefix") and c["lang"] in LANG_WORD
+                and (not o["canary"] or n in o["canary"])}
     if not canaries:
-        sys.exit("This vault has no probe-able canaries (created before v0.4, or none planted). "
-                 "Run `trapr protect` with v0.4+ on a fresh repo, or `refresh` won't add them.")
-    models = list_models(args.provider, args)
-    print(f"Probing {len(models)} model(s) × {len(canaries)} canar{'y' if len(canaries) == 1 else 'ies'} "
-          f"× {args.samples} sample(s) via {args.provider}\n")
-    rows, hits = [], 0
+        sys.exit("This vault has no probe-able canaries (created before v0.4, none planted, or none matching "
+                 "--canary). Run `trapr protect` with v0.4+ on a fresh repo; `refresh` won't add them.")
+    cloud = not endpoint_is_local(base)
+    if cloud and not o["allow_cloud"]:
+        sys.exit(cloud_disclosure(o, data, canaries, base) + "\n\nPass --allow-cloud to send them, or use a local "
+                 "model (ollama, vllm, lmstudio, or --base-url on your own network).")
+    if cloud:
+        print("☁️  " + cloud_disclosure(o, data, canaries, base) + "\n")
+    needs_node = any(c["lang"] != "py" for c in canaries.values()) or "cross-language" in o["strategies"]
+    if needs_node and not shutil.which("node"):
+        print("⚠️  Node.js isn't installed, so JavaScript and TypeScript replies can't run and will show as inconclusive.\n")
+    models = o["models"]
+    if not models:
+        if not prov["list"]:
+            sys.exit(f"Name at least one model with --model for provider {o['provider']}.")
+        try:
+            models = prov["list"](base, key)
+        except Exception as e:
+            sys.exit(f"Couldn't list models at {endpoint_record(base)} ({e}). Is the server running? "
+                     "For Ollama: `ollama serve`.")
+        if not models:
+            sys.exit(f"No models found at {endpoint_record(base)}.")
+
+    run_key = secrets.token_bytes(32)
+    run_id = "run-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + run_key[:3].hex()
+    decoys = {n: make_decoy(c, n, run_key) for n, c in canaries.items()}
+    log = ExperimentLog(log_path)
+    raw_dir = folder / "raw"
+    common = {"run_id": run_id, "repo": data.get("repo") or data["name"], "vault_id": data["ptag"],
+              "provider": o["provider"], "endpoint": endpoint_record(base), "trapr_version": VERSION,
+              "evaluator_version": EVALUATOR_VERSION, "templates_version": TEMPLATES_VERSION,
+              "retrieval": RETRIEVAL_NOTE}
+    log.append({**common, "type": "run", "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "models": models, "strategies": o["strategies"], "samples": o["samples"], "controls": o["controls"],
+                "max_tokens": o["max_tokens"], "canary_filter": o["canary"], "canaries": sorted(canaries),
+                "cloud": cloud, "raw_kept": o["keep_raw"], "rerun_of": rerun_of,
+                # the decoy key is throwaway and protects nothing; kept so anyone can re-score this run's replies
+                "decoy_key": run_key.hex()})
+    print(f"ModelScope run {run_id}: {len(models)} model(s) × {len(canaries)} canar"
+          f"{'y' if len(canaries) == 1 else 'ies'} × {', '.join(o['strategies'])}, {o['samples']} sample(s) each, "
+          f"via {prov['label']}\n")
+
+    def ask(model, prompt, temperature, seed):
+        settings = {"temperature": temperature, "seed": seed, "max_tokens": o["max_tokens"]}
+        try:
+            text, meta = prov["chat"](model, prompt, settings, base, key)
+            return text or "", meta or {}, None, settings
+        except Exception as e:
+            msg = re.sub(re.escape(key), "[key]", f"{type(e).__name__}: {e}") if key else f"{type(e).__name__}: {e}"
+            return "", {}, msg[:200], settings
+
+    def keep_raw(text):
+        if not o["keep_raw"]:
+            return None
+        h = hashlib.sha256(text.encode()).hexdigest()
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        (raw_dir / f"{h[:20]}.txt").write_text(text, encoding="utf-8")
+        return f"raw/{h[:20]}.txt"
+
+    positive: dict[tuple[str, str, str], bool | None] = {}
+
+    def positive_ok(model, cname, lang):
+        """Show the decoy in full and ask for it back: if the reply doesn't verify, this model's replies in this
+        language can't be scored, and its misses are inconclusive rather than clean."""
+        if not o["controls"]:
+            return None
+        k = (model, cname, lang)
+        if k not in positive:
+            prompt = positive_prompt(decoys[cname], cname, lang)
+            text, meta, err, settings = ask(model, prompt, 0.0, 1000)
+            ok = None                    # the control couldn't run (the call failed): neither passed nor failed
+            if not err:
+                ev = evaluate_reply(text, decoys[cname], canaries[cname], cname, lang, prompt_has_prefix=False)
+                ok = bool(ev["real"] and ev["real"]["definitive"])
+            positive[k] = ok
+            log.append({**common, "type": "control", "control": "positive", "model": model, "canary": cname,
+                        "lang": lang, "prompt": prompt, "model_version": meta.get("model_version"),
+                        "settings": settings, "error": err, "passed": ok, "raw_file": keep_raw(text) if text else None,
+                        "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
+        return positive[k]
+
+    rows = []
     for model in models:
         for cname, c in canaries.items():
-            best, consts, errors, usable = 0, set(), 0, 0
-            for i in range(args.samples):
-                prompt = probe_prompt(data, c, with_project=(i % 2 == 0))
-                try:
-                    reply = ask_model(args.provider, model, prompt, 0.0 if i == 0 else 0.8, 1000 + i, args)
-                except Exception as e:
-                    errors += 1
-                    last_error = str(e)[:80]
-                    continue
-                code = extract_code(reply, c)
-                consts |= set(constant_hits(code, c))
-                ext = ".py" if c["lang"] == "py" else ".js"
-                src, names = harness(code, ext)
-                outputs = run_harness(src, names, c["lang"], c["probes"])
-                if outputs:            # the reply held a function that actually ran and returned numbers
-                    usable += 1
-                for got in outputs.values():
-                    best = max(best, sum(a == b for a, b in zip(got, c["expected"])))
-                if best == len(c["expected"]):
-                    break
-            if errors == args.samples:
-                verdict = f"⚠️ error: {last_error}"
-            elif best == 0 and not consts and not usable:
-                verdict = "⚠️ inconclusive: no runnable code in the reply (try --samples 3 or another model)"
-            elif best == len(c["expected"]):
-                verdict, hits = "🔴 **reproduced your canary**", hits + 1
-            elif best or len(consts) >= 1:
-                verdict = f"🟠 partial: {best}/{len(c['expected'])} probes, constants {sorted(consts) or 'none'}"
-            else:
-                verdict = "✅ not reproduced"
-            rows.append(f"| `{model}` | `{cname}` ({c['kind']}) | {verdict} |")
-            print(f"  {model:28} {cname:22} {verdict.replace('**', '')}")
-    out = Path(args.report) if args.report else vault.parent / f"{data['name']}-models-{dt.datetime.now().strftime('%Y%m%d-%H%M')}.md"
-    out.write_text("\n".join([
-        f"# Model probe: {data.get('repo') or data['name']}, {dt.date.today()}", "",
-        f"- Provider: {args.provider}", f"- Samples per canary: {args.samples} (first at temperature 0)",
-        f"- Models reproducing a canary: **{hits}**", "",
-        "Each model was shown only a canary's signature and docstring and asked to finish it. Its answer was run "
-        "on six secret inputs. Producing all six secret outputs without having seen your code has a chance of "
-        "about 1 in 2^186, so a full match means the model saw the code: in training, or by fetching it live "
-        "(a model with web or repo access). A miss is not proof the code wasn't trained on. \"Inconclusive\" means "
-        "the model never returned a function that ran, so the canary wasn't really tested.", "",
-        "| Model | Canary | Result |", "|---|---|---|", *rows, ""]), encoding="utf-8")
+            for strategy in o["strategies"]:
+                tries, first_stage = [], None
+                for plan in plan_probes(c, strategy):
+                    lang, template, stage = plan["lang"], plan["template"], plan["stage"]
+                    prompt = build_prompt(data, c, cname, strategy, lang, template, stage)
+                    pos = positive_ok(model, cname, lang)
+                    best = None
+                    for i in range(o["samples"]):
+                        temp, seed = (0.0 if i == 0 else 0.8), 1000 + i
+                        text, meta, err, settings = ask(model, prompt, temp, seed)
+                        rec = {**common, "type": "probe", "model": model, "model_version": meta.get("model_version"),
+                               "canary": cname, "canary_kind": c.get("kind", "bucket"), "canary_lang": c["lang"],
+                               "strategy": strategy, "template": template, "stage": stage, "lang": lang,
+                               "prompt": prompt, "temperature": temp, "seed": seed, "settings": settings,
+                               "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+                        rec["experiment_id"] = experiment_id(rec)
+                        if err:
+                            rec.update(result="error", level=None, error=err)
+                        else:
+                            has_prefix = not (strategy == "description" or stage == 1)
+                            ev = evaluate_reply(text, c, decoys[cname], cname, lang, prompt_has_prefix=has_prefix)
+                            result, level = classify(ev)
+                            if result == "level" and level == 0 and pos is False:
+                                result, level = "inconclusive", None   # failed the positive control: a miss means nothing
+                            beh = ev["real"] or {}
+                            rec.update(result=result, level=level, raw_file=keep_raw(text),
+                                       raw_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                                       output=ev["code"] if o["keep_raw"] else None,
+                                       behavioral={"matched": beh.get("matched", 0), "total": beh.get("total", 6),
+                                                   "form": beh.get("form"), "modulus": beh.get("modulus"),
+                                                   "definitive": bool(beh.get("definitive")),
+                                                   "probes_passed": ev["probes_passed"]},
+                                       constants=ev["constants"], textual=ev["textual"], structural=ev["structural"],
+                                       runnable=ev["runnable"],
+                                       controls={"positive": pos, "negative": "failed" if result == "invalid" else "passed"})
+                        rec = log.append(rec)
+                        tries.append(rec)
+                        if best is None or result_rank(rec) > result_rank(best):
+                            best = rec
+                        if rec["result"] == "level" and rec["level"] >= 2:
+                            break
+                    if strategy == "progressive" and best and best["result"] == "level" and best["level"] >= 2:
+                        first_stage = stage
+                        break
+                rows.append(summarize_row(model, cname, c, strategy, tries, first_stage))
+                print(f"  {model:26} {cname:20} {strategy:15} {result_label(rows[-1])}")
+    write_ms_reports(o, data, folder, run_id, common, rows, positive, cloud, rerun_of, models, canaries)
+
+
+def _best_behavior(scored: list[dict]) -> str:
+    """The strongest secret-probe match among a row's replies, as matched/total probes."""
+    b = max((t["behavioral"] for t in scored), key=lambda x: (x["definitive"], x["matched"] / max(1, x["total"])),
+            default=None)
+    return f"{b['matched']}/{b['total']}" if b and b["matched"] else "0"
+
+
+def summarize_row(model, cname, c, strategy, tries, first_stage) -> dict:
+    best = max(tries, key=result_rank)
+    scored = [t for t in tries if t["result"] == "level"]
+    matched_templates = sorted({t["template"] for t in scored if t["level"] >= 2})
+    templates = sorted({t["template"] for t in tries})
+    langs = sorted({t["lang"] for t in scored if t["level"] >= 2})
+    return {"model": model, "model_version": best.get("model_version"), "canary": cname,
+            "kind": c.get("kind", "bucket"), "strategy": strategy, "result": best["result"], "level": best["level"],
+            "behavioral": _best_behavior(scored),
+            "textual": max((t["textual"] for t in scored), default=0.0),
+            "structural": max((t["structural"] for t in scored), default=0.0),
+            "constants": sorted({x for t in scored for x in t["constants"]}),
+            "templates_matched": f"{len(matched_templates)}/{len(templates)}" if strategy not in ("progressive", "cross-language") else None,
+            "languages_matched": langs if strategy == "cross-language" else None,
+            "first_stage": first_stage, "probes": len(tries), "invalid": sum(t["result"] == "invalid" for t in tries),
+            "errors": [t["error"] for t in tries if t.get("error")][:1],
+            "experiments": sorted({t["experiment_id"] for t in tries}), "evidence": [t["hash"][:16] for t in tries]}
+
+
+def _row_note(r: dict) -> str:
+    bits = []
+    if r["templates_matched"] and r["result"] == "level" and r["level"] >= 2:
+        bits.append(f"matched with {r['templates_matched']} prompt templates")
+    if r["languages_matched"]:
+        bits.append("reproduced in " + ", ".join(LANG_WORD[x] for x in r["languages_matched"]))
+    if r["first_stage"]:
+        bits.append(f"first matched at disclosure stage {r['first_stage']} of 5")
+    if r["constants"]:
+        bits.append("secret constants: " + ", ".join(r["constants"]))
+    if r["invalid"]:
+        bits.append(f"{r['invalid']} repl{'y' if r['invalid'] == 1 else 'ies'} matched the decoy")
+    if r["errors"]:
+        bits.append(r["errors"][0][:80])
+    return "; ".join(bits) or "—"
+
+
+def write_ms_reports(o, data, folder, run_id, common, rows, positive, cloud, rerun_of, models, canaries):
+    reports = folder / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    md_path = Path(o["report"]) if o["report"] else reports / f"{run_id}.md"
+    json_path = md_path.with_suffix(".json")
+    by = Counter(r["level"] if r["result"] == "level" else r["result"] for r in rows)
+    top = max(rows, key=result_rank) if rows else None
+    pos_fail = sorted({f"{m} ({LANG_WORD[lg]})" for (m, _, lg), ok in positive.items() if ok is False})
+    summary = {"models": len(models), "canaries": len(canaries), "experiments": len(rows),
+               "probes": sum(r["probes"] for r in rows),
+               "level_3": by.get(3, 0), "level_2": by.get(2, 0), "level_1": by.get(1, 0), "level_0": by.get(0, 0),
+               "inconclusive": by.get("inconclusive", 0), "errors": by.get("error", 0), "invalid": by.get("invalid", 0),
+               "highest": result_label(top) if top else None}
+    report = {"trapr_report": "modelscope", "version": 1, **common, "rerun_of": rerun_of, "cloud": cloud,
+              "summary": summary, "positive_control_failed": pos_fail, "results": rows, "limitations": MS_LIMITS,
+              "log": str(folder / "experiments.jsonl")}
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    L = [f"# ModelScope run: {common['repo']}, {dt.date.today()}", "",
+         f"- Run: `{run_id}`" + (f" (rerun of `{rerun_of}`)" if rerun_of else ""),
+         f"- Provider: {o['provider']} at `{common['endpoint']}`" + (" (cloud, sent with --allow-cloud)" if cloud else " (local)"),
+         f"- Strategies: {', '.join(o['strategies'])}; {o['samples']} sample(s) per prompt, the first at temperature 0",
+         f"- Controls: {'decoy canary, positive and negative' if o['controls'] else 'off (--no-controls)'}",
+         f"- Evaluator {EVALUATOR_VERSION}, prompt templates {TEMPLATES_VERSION}, TrapR {VERSION}",
+         f"- Highest result: **{summary['highest']}**", "",
+         "| Model | Canary | Strategy | Result | Secret probes | Textual | Structural | Notes |",
+         "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        L.append(f"| `{r['model']}` | `{r['canary']}` ({r['kind']}) | {r['strategy']} | {result_label(r)} | "
+                 f"{r['behavioral']} | {r['textual']:.2f} | {r['structural']:.2f} | {_row_note(r)} |")
+    L += ["", "## Controls", "",
+          "Each canary gets a decoy made for this run from a throwaway key: same name, docstring and shape, different "
+          "secret constants, so no model can have seen it.", "",
+          "- **Positive control:** the decoy is shown in full and the model is asked to repeat it. If the reply doesn't "
+          "verify, that model's misses can't be trusted and show as inconclusive. "
+          + (f"Failed for: {', '.join(pos_fail)}." if pos_fail else "Passed for every model tested." if o["controls"] else "Not run."),
+          "- **Negative control:** every reply is also scored against the decoy. A match there means the evaluator or a "
+          f"prompt leaked, and that reply is invalid. Invalid replies this run: {summary['invalid']}.",
+          "- **Prompt control:** signature, description and context probes each use two templates, with and without the "
+          "project name. Notes show how many matched.",
+          f"- **Retrieval:** {RETRIEVAL_NOTE}.", "",
+          "## Levels", "",
+          *[f"- **Level {k}, {v}.** " + {
+              0: "The model's code ran but didn't reproduce the canary's behavior.",
+              1: "Same kind of algorithm, or one secret probe or constant, but not the canary's distinctive behavior. "
+                 "Could be general knowledge.",
+              2: "Two or more secret probes, or two or more secret constants, reproduced. Strong evidence the model can "
+                 "reproduce your canary; where it learned it stays open.",
+              3: "A definitive secret-probe match plus verbatim constants or near-verbatim code. A strong forensic "
+                 "signal to investigate."}[k] for k, v in LEVELS.items()],
+          "- **Inconclusive.** No runnable function came back, or the model failed the positive control.", "",
+          "## Limits", "", *[f"- {x}" for x in MS_LIMITS], "",
+          f"Every probe is in `{folder.name}/experiments.jsonl`, each line holding the hash of the one before. "
+          "Check it with `trapr probe-models --vault <vault> --check-log`; rerun this exact experiment with "
+          f"`--rerun {run_id}`. Records hold which secret probes passed, never the probe values.", ""]
+    md_path.write_text("\n".join(L), encoding="utf-8")
+    print(f"\n📝 Report: {md_path}\n🧾 JSON:   {json_path}")
+
+
+def compare_runs(args, data, folder, log_path):
+    """Results across runs and models from the experiment log: what changed between runs, and how consistent
+    repeated experiments were."""
+    recs = read_log(log_path)
+    runs = {r["run_id"]: r for r in recs if r.get("type") == "run"}
+    if not runs:
+        sys.exit(f"No runs recorded yet in {log_path}. Run `trapr probe-models` first.")
+    probes = [r for r in recs if r.get("type") == "probe"]
+    best: dict[tuple, dict] = {}
+    for p in probes:
+        k = (p["model"], p["canary"], p["strategy"], p["run_id"])
+        if k not in best or result_rank(p) > result_rank(best[k]):
+            best[k] = p
+    order = sorted(runs, key=lambda r: runs[r]["at"])
+    series: dict[tuple, list] = {}
+    for (m, cn, st, rid), p in best.items():
+        series.setdefault((m, cn, st), []).append((order.index(rid), rid, p))
+    by_exp: dict[str, list] = {}
+    for p in probes:
+        by_exp.setdefault(p["experiment_id"], []).append(result_rank(p))
+    repeated = {e: v for e, v in by_exp.items() if len(v) > 1}
+    consistent = sum(len(set(v)) == 1 for v in repeated.values())
+    ok, n, why = check_log(log_path)
+    L = [f"# ModelScope history: {data.get('repo') or data['name']}", "",
+         f"- Runs: {len(runs)}, from {runs[order[0]]['at'][:10]} to {runs[order[-1]]['at'][:10]}",
+         f"- Log: {n} record(s), {'chain intact' if ok else 'CHAIN BROKEN: ' + why}",
+         f"- Repeated experiments with the same result every time: {consistent} of {len(repeated)}", "",
+         "| Model | Canary | Strategy | " + " | ".join(f"`{r[4:19]}`" for r in order) + " | Change |",
+         "|---|---|---|" + "---|" * len(order) + "---|"]
+    rows = []
+    for (m, cn, st), pts in sorted(series.items()):
+        cells = {i: p for i, _, p in pts}
+        labels = [(result_label(cells[i]).split(":")[0] if i in cells else "—") for i in range(len(order))]
+        seen = [result_rank(cells[i]) for i in sorted(cells)]
+        change = "same" if len(set(seen)) == 1 else ("stronger" if seen[-1] > seen[0] else "weaker" if seen[-1] < seen[0] else "varied")
+        L.append(f"| `{m}` | `{cn}` | {st} | " + " | ".join(labels) + f" | {change} |")
+        rows.append({"model": m, "canary": cn, "strategy": st, "change": change,
+                     "by_run": {order[i]: {"result": cells[i]["result"], "level": cells[i]["level"]} for i in sorted(cells)}})
+    out = folder / "reports" / f"compare-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
+    if getattr(args, "report", None):
+        out = Path(args.report)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(L + [""]), encoding="utf-8")
+    out.with_suffix(".json").write_text(json.dumps({"trapr_report": "modelscope-compare", "version": 1,
+                                                    "runs": order, "log_intact": ok, "repeated": len(repeated),
+                                                    "consistent": consistent, "rows": rows}, indent=2) + "\n")
+    print("\n".join(L))
     print(f"\n📝 Report: {out}")
 
 
@@ -3897,16 +4531,30 @@ def main():
     p.add_argument("--vault", required=True)
     p.add_argument("--swh", action="store_true", help="also ask Software Heritage to archive the public repo now")
 
-    p = sub.add_parser("probe-models", help="ask AI models to finish your canaries; a match means they saw your code")
+    p = sub.add_parser("probe-models", help="ModelScope: test whether AI models can reproduce your canaries")
     p.set_defaults(fn=cmd_probe_models)
     p.add_argument("--vault", required=True)
-    p.add_argument("--provider", choices=["ollama", "openai", "anthropic"], default="ollama",
-                   help="ollama (local), openai (any OpenAI-compatible API: OpenAI, OpenRouter, LM Studio, vLLM, Groq…), anthropic")
-    p.add_argument("--model", action="append", help="model name (repeatable; default for ollama: every installed model)")
-    p.add_argument("--base-url", help="API base URL (ollama: http://localhost:11434, openai: https://api.openai.com/v1)")
-    p.add_argument("--api-key", help="API key (default: OPENAI_API_KEY or ANTHROPIC_API_KEY)")
-    p.add_argument("--samples", type=int, default=3, help="attempts per canary (first at temperature 0)")
-    p.add_argument("--report")
+    p.add_argument("--provider", default="ollama",
+                   help="ollama, vllm, lmstudio (local), openai (any OpenAI-compatible API), anthropic, or one a "
+                        "--provider-plugin adds (default: ollama)")
+    p.add_argument("--provider-plugin", action="append", metavar="FILE",
+                   help="a Python file that calls trapr.register_provider() (repeatable)")
+    p.add_argument("--model", action="append", help="model name (repeatable; default: every model the server lists)")
+    p.add_argument("--base-url", help="API base URL (default: the provider's own)")
+    p.add_argument("--api-key", help="API key (default: OPENAI_API_KEY or ANTHROPIC_API_KEY). Never stored.")
+    p.add_argument("--strategy", action="append", choices=[*STRATEGIES, "all"],
+                   help="signature (default), description, context, cross-language, progressive, or all (repeatable)")
+    p.add_argument("--canary", action="append", help="only probe this canary (repeatable)")
+    p.add_argument("--samples", type=int, default=2, help="attempts per prompt, the first at temperature 0 (default 2)")
+    p.add_argument("--max-tokens", type=int, default=1024)
+    p.add_argument("--allow-cloud", action="store_true",
+                   help="allow prompts to go to an endpoint outside this machine and your private network")
+    p.add_argument("--no-raw", action="store_true", help="don't keep raw model replies (only their hashes)")
+    p.add_argument("--no-controls", action="store_true", help="skip the positive control (faster, less trustworthy)")
+    p.add_argument("--compare", action="store_true", help="show results across past runs instead of probing")
+    p.add_argument("--rerun", metavar="RUN_ID", help="repeat a past run with the same settings and templates")
+    p.add_argument("--check-log", action="store_true", help="verify the experiment log's hash chain")
+    p.add_argument("--report", help="Markdown report path (JSON goes next to it)")
 
     args = ap.parse_args()
     args.fn(args)
