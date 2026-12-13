@@ -64,7 +64,7 @@ runs:
 
     - name: Install optional AST support
       shell: bash
-      run: pip install --quiet "tree-sitter>=0.23" "tree-sitter-language-pack>=0.6" || true
+      run: pip install --quiet "tree-sitter==0.27.0" "tree-sitter-language-pack==2.2.0" || true   # exact versions: this job can read your vaults
 
     - name: Take triage decisions from issues
       if: ${{ inputs.ledger != '' }}

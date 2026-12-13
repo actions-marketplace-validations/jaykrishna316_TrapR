@@ -30,12 +30,13 @@ jobs:
         run: python tests/test_trapr.py && python tests/test_similarity.py && python tests/test_constants.py && python tests/test_units.py && python tests/test_mcp.py && python tests/test_canary_forms.py && python tests/test_grades.py && python tests/test_hunt.py && python tests/test_workflow.py && python tests/test_policy.py && python tests/test_sandbox.py && python tests/test_modelscope.py && python tests/test_provenance.py && python tests/test_protect.py && python tests/benchmark.py --check
       - name: Build
         run: |
-          pip install build
+          pip install build==1.6.1
           python -m build
           python mcp/build_bundle.py mcp-dist
-          mkdir -p mcp-dist/check && (cd mcp-dist/check && unzip -q ../trapr-mcp.mcpb && npx -y @anthropic-ai/mcpb validate manifest.json)
+          mkdir -p mcp-dist/check && (cd mcp-dist/check && unzip -q ../trapr-mcp.mcpb && npx -y @anthropic-ai/mcpb@2.1.2 validate manifest.json)
           sha256sum trapr.py > SHA256SUMS
           (cd mcp-dist && sha256sum trapr-mcp.mcpb) >> SHA256SUMS
+          (cd dist && sha256sum *) >> SHA256SUMS
           cat SHA256SUMS
       - name: GitHub release
         env:
@@ -67,7 +68,11 @@ jobs:
           [ "$got" = "$want" ] || { echo "::error::bundle sha256 $got does not match server.json $want"; exit 1; }
           jq -r '.name, .version' server.json
       - name: Install mcp-publisher
-        run: curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.16/mcp-publisher_linux_amd64.tar.gz | tar xz mcp-publisher
+        # pinned by version and by hash: this job holds the identity that publishes io.github.jaykrishna316/trapr
+        run: |
+          curl -fsSL -o mcp-publisher.tar.gz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.16/mcp-publisher_linux_amd64.tar.gz
+          echo "6e2f799550cf843c6fd3350498d56cc49be3dc0af1e6237eb0e6435c7a9d5c05  mcp-publisher.tar.gz" | sha256sum -c -
+          tar xzf mcp-publisher.tar.gz mcp-publisher
       - name: Validate
         run: ./mcp-publisher validate server.json
       - name: Publish to the MCP Registry
