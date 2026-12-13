@@ -52,6 +52,18 @@ ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenanc
 **Safety**
 - The Python harness now refuses file access, new processes and threads, sockets, native code and new imports with an
   audit hook and resource limits, on top of the existing isolation. Suspect code that tries any of these fails instead.
+- Suspect JavaScript and TypeScript now run in an empty V8 context inside Node's permission sandbox, with no
+  `process`, `require`, `fetch`, `eval` or imports, so they can't reach files, processes or the network. On a Node.js
+  without the permission model (older than 20), TrapR no longer runs that code at all: it warns once and skips the
+  canary behavior checks for those files. Markers, canary constants and fingerprints still count.
+- Vaults, their `.md.bak` backups and split-off key files are created owner-only (mode 600) from the start, and an
+  older vault is made owner-only the next time TrapR writes it.
+- `--key` takes only the path to a key file. A key typed on the command line ends up in shell history and the process
+  list; set `TRAPR_KEY` or `TRAPR_KEY_FILE` instead.
+- The hunt action, like protect, asks GitHub whether the repo is private and stops unless it is. Scheduled runs carry no
+  repository visibility, so the old check let them through.
+- The release workflow and the hunt and protect actions install exact versions of their tools, the MCP publisher is
+  checked against its known SHA-256 before it runs, and `SHA256SUMS` now covers the wheel and sdist too.
 
 **Fixes**
 - TrapR's own `.gitignore` now ignores `*.trapr-key` files too, next to the vault rule, so a split-off key can't be
