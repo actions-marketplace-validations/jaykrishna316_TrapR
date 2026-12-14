@@ -182,7 +182,7 @@ def main() -> int:
         sm, rep = hunt(sources=None, source_plugin=[])
     finally:
         ts.fetch = real
-    out.append(("with no --sources, the policy's sources are searched", "crates.io" in rep and "GitLab" not in rep))
+    out.append(("with no --sources, the policy's sources are searched", ts.SOURCES["crates"]["label"] in rep and "GitLab" not in rep))
     out.append(("crates.io: a crate with your code is flagged", any(r["repo"] == "crates:dupe@0.1.0" for r in sm["repos"])))
     out.append(("built-in defaults are unchanged", ts.default_sources() == list(ts.HUNT_SOURCES)))
 
