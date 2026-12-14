@@ -233,7 +233,9 @@ secret probes in the sandbox, and grades the result:
 - **Strategies:** `signature` (default), `description` (purpose only, no signature), `context` (a call site),
   `cross-language` (a Python canary asked for in JavaScript and TypeScript, and so on) and `progressive` (name, then
   signature, docstring, call site, then a skeleton with every secret constant masked; the report gives the first stage
-  that reproduced it). Each comes with two prompt templates, with and without your project's name.
+  that reproduced it). The skeleton shows the function's shape, so at that stage only a secret probe or constant
+  counts: a reply that just follows the skeleton stays at Level 0. Each comes with two prompt templates, with and
+  without your project's name.
 - **Controls:** every run mints a throwaway decoy canary. Shown in full and asked to repeat it, a model that can't is
   marked inconclusive instead of clean (positive control). Every reply is also scored against the decoy; a match there
   means a leak, and the reply is invalid (negative control).

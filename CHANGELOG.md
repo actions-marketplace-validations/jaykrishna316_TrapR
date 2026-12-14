@@ -8,6 +8,8 @@ ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenanc
 - **Five probe strategies:** signature (default), description, context, cross-language and progressive disclosure,
   each with two prompt templates (with and without the project name). Progressive runs record the first stage that
   reproduced the canary; its last stage is a skeleton with every secret constant masked.
+  At that last stage a reply in the skeleton's own shape is not counted as Level 1, since the prompt showed it;
+  only a secret probe or constant counts there (evaluator 2.1).
 - **Controls from a decoy canary minted per run:** a positive control (repeat the decoy; a model that can't has its
   misses marked inconclusive) and a negative control (a reply matching the decoy is invalid).
 - **Levels 0 to 3** from secret-probe behavior, secret constants, and textual and structural similarity.

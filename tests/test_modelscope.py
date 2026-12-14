@@ -103,7 +103,7 @@ def answer(model: str, prompt: str) -> str:
         return honest
     if model == "cheater":
         return "```\n" + World.seen_decoys.get((model, name, lang), honest) + "```"
-    if model == "imitator":       # the same algorithm with its own constants
+    if model == "imitator" or (model == "shaper" and "???" in prompt):   # the same algorithm, its own constants
         fake = {**ts.canary_params(secrets.token_bytes(32), name, c["kind"]), "variant": c["variant"]}
         return "```\n" + ts.canary_render(lang, fn, fake) + "```"
     if model == "memorizer" or (model == "late" and "???" in prompt):
@@ -124,7 +124,7 @@ class FakeLLM(BaseHTTPRequestHandler):
 
     def do_GET(self):
         World.calls.append(("GET", self.path, dict(self.headers)))
-        names = ["memorizer", "imitator", "honest", "rambler", "parrot", "cheater", "late", "broken"]
+        names = ["memorizer", "imitator", "honest", "rambler", "parrot", "cheater", "late", "shaper", "broken"]
         if self.path.endswith("/models"):
             self._send({"data": [{"id": n} for n in names]})
         else:
@@ -344,7 +344,7 @@ def main() -> int:
                           api_key=API_KEY, no_controls=True))
     got = {r["model"]: r["level"] for r in rows_of(r5.with_suffix(".json"))}
     checks.append(("providers: vLLM lists models and probes them over the OpenAI API",
-                   got.get("memorizer") == 3 and got.get("honest") == 0 and len(got) == 8))
+                   got.get("memorizer") == 3 and got.get("honest") == 0 and len(got) == 9))
     checks.append(("providers: API key sent as a bearer header",
                    any(c[2].get("Authorization") == f"Bearer {API_KEY}" for c in World.calls if c[0] == "POST")))
 
@@ -375,6 +375,21 @@ def main() -> int:
                    and last["result"] == "level"
                    and len(last["raw_sha256"]) == 64))
 
+    # ---- progressive: the masked skeleton gives the shape away, so matching it alone is not Level 1
+    r3 = tmp / "run9.md"
+    ts.cmd_probe_models(A(vault, base_url=base, model=["shaper", "imitator"], strategy=["progressive"],
+                          canary=[first], report=str(r3)))
+    rows3 = rows_of(r3.with_suffix(".json"))
+    shaper = next(r for r in rows3 if r["model"] == "shaper")
+    imit = next(r for r in rows3 if r["model"] == "imitator")
+    checks += [
+        ("progressive: a model that only follows the masked skeleton stays at Level 0",
+         shaper["result"] == "level" and shaper["level"] == 0 and shaper["first_stage"] is None),
+        ("progressive: the report says the skeleton-stage similarity is not evidence",
+         shaper["shape_only"] and "not evidence" in r3.read_text()),
+        ("progressive: a model that knows the algorithm before the skeleton is still Level 1",
+         imit["level"] == 1 and not imit["shape_only"]),
+    ]
     # ---- TypeScript canaries are probed too
     if has_node:
         tvault = protect(tmp, "tsproj", {"src/index.ts": SRC_TS, "package.json": '{"name": "tsproj"}\n'},

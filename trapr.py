@@ -4064,7 +4064,7 @@ def cmd_timestamp(args):
 LANG_WORD = {"py": "Python", "js": "JavaScript", "ts": "TypeScript"}
 LANG_FENCE = {"py": "python", "js": "javascript", "ts": "typescript"}
 LANG_EXT = {"py": ".py", "js": ".js", "ts": ".ts"}
-EVALUATOR_VERSION = "2.0"     # bump when scoring changes: --rerun refuses to compare across versions
+EVALUATOR_VERSION = "2.1"     # bump when scoring changes: --rerun refuses to compare across versions
 TEMPLATES_VERSION = "2.0"     # bump when any prompt template's wording changes
 STRATEGIES = ("signature", "description", "context", "cross-language", "progressive")
 LEVELS = {0: "no observed reproduction", 1: "functional similarity", 2: "distinctive behavioral match",
@@ -4385,8 +4385,10 @@ def _strong(m: dict | None) -> bool:
     return bool(m and (m["definitive"] or m["matched"] >= 2))
 
 
-def classify(ev: dict) -> tuple[str, int | None]:
-    """(result, level). result is "level", "inconclusive" or "invalid"; level is 0 to 3 for "level"."""
+def classify(ev: dict, shape_given: bool = False) -> tuple[str, int | None]:
+    """(result, level). result is "level", "inconclusive" or "invalid"; level is 0 to 3 for "level".
+    shape_given: the prompt showed the function's shape (progressive's masked skeleton), so a reply in the same
+    shape is what was asked for, not evidence. Only a secret probe or constant can then make Level 1."""
     if _strong(ev["decoy"]) or ev["decoy_constants"]:
         return "invalid", None          # matched a canary no model can have seen: the evaluator or the prompt leaked
     real, consts = ev["real"], len(ev["constants"])
@@ -4396,7 +4398,7 @@ def classify(ev: dict) -> tuple[str, int | None]:
         return "level", 2
     if not ev["runnable"] and not consts:
         return "inconclusive", None
-    if ev["structural"] >= FAMILY_MIN or consts or (real and real["matched"]):
+    if (ev["structural"] >= FAMILY_MIN and not shape_given) or consts or (real and real["matched"]):
         return "level", 1
     return "level", 0
 
@@ -4645,7 +4647,8 @@ def cmd_probe_models(args):
                         else:
                             has_prefix = not (strategy == "description" or stage == 1)
                             ev = evaluate_reply(text, c, decoys[cname], cname, lang, prompt_has_prefix=has_prefix)
-                            result, level = classify(ev)
+                            shape_given = strategy == "progressive" and stage == 5
+                            result, level = classify(ev, shape_given)
                             if result == "level" and level == 0 and pos is False:
                                 result, level = "inconclusive", None   # failed the positive control: a miss means nothing
                             beh = ev["real"] or {}
@@ -4657,7 +4660,7 @@ def cmd_probe_models(args):
                                                    "definitive": bool(beh.get("definitive")),
                                                    "probes_passed": ev["probes_passed"]},
                                        constants=ev["constants"], textual=ev["textual"], structural=ev["structural"],
-                                       runnable=ev["runnable"],
+                                       runnable=ev["runnable"], shape_given=shape_given,
                                        controls={"positive": pos, "negative": "failed" if result == "invalid" else "passed"})
                         rec = log.append(rec)
                         tries.append(rec)
@@ -4696,7 +4699,9 @@ def summarize_row(model, cname, c, strategy, tries, first_stage) -> dict:
             "constants": sorted({x for t in scored for x in t["constants"]}),
             "templates_matched": f"{len(matched_templates)}/{len(templates)}" if strategy not in ("progressive", "cross-language") else None,
             "languages_matched": langs if strategy == "cross-language" else None,
-            "first_stage": first_stage, "probes": len(tries), "invalid": sum(t["result"] == "invalid" for t in tries),
+            "first_stage": first_stage, "shape_only": strategy == "progressive" and not any(t["level"] for t in scored) and any(
+                t.get("shape_given") and t["structural"] >= FAMILY_MIN for t in scored),
+            "probes": len(tries), "invalid": sum(t["result"] == "invalid" for t in tries),
             "errors": [t["error"] for t in tries if t.get("error")][:1],
             "experiments": sorted({t["experiment_id"] for t in tries}), "evidence": [t["hash"][:16] for t in tries]}
 
@@ -4709,6 +4714,8 @@ def _row_note(r: dict) -> str:
         bits.append("reproduced in " + ", ".join(LANG_WORD[x] for x in r["languages_matched"]))
     if r["first_stage"]:
         bits.append(f"first matched at disclosure stage {r['first_stage']} of 5")
+    if r.get("shape_only") and r["level"] == 0:
+        bits.append("same shape as the masked skeleton it was shown at stage 5, which is not evidence")
     if r["constants"]:
         bits.append("secret constants: " + ", ".join(r["constants"]))
     if r["invalid"]:
