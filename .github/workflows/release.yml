@@ -3,10 +3,13 @@
 #     (the curl install path, the GitHub Action and one-click install in Claude Desktop). Not published to PyPI.
 #  2. the MCP server to the official MCP Registry as io.github.jaykrishna316/trapr, signed in with this
 #     repository's GitHub identity (OIDC), so only this repository can publish under that name. No secrets needed.
+# A push to the trapr2.0 branch is a dry run: every step runs except creating the GitHub release, signing in to
+# the MCP Registry and publishing there. The built files are kept as a workflow artifact for a week.
 name: release
 on:
   push:
     tags: ["v*"]
+    branches: ["trapr2.0"]
 
 permissions:
   contents: write
@@ -14,6 +17,8 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -25,7 +30,12 @@ jobs:
       - name: Check version matches tag
         run: |
           v=$(python trapr.py --version)
-          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "::error::trapr.py says $v but tag is ${GITHUB_REF_NAME}"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          if [ "$PUBLISH" = "true" ]; then
+            [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "::error::trapr.py says $v but tag is ${GITHUB_REF_NAME}"; exit 1; }
+          else
+            echo "Dry run on ${GITHUB_REF_NAME}: would release v$v"
+          fi
       - name: Test
         run: python tests/test_trapr.py && python tests/test_similarity.py && python tests/test_constants.py && python tests/test_units.py && python tests/test_mcp.py && python tests/test_canary_forms.py && python tests/test_grades.py && python tests/test_hunt.py && python tests/test_workflow.py && python tests/test_policy.py && python tests/test_sandbox.py && python tests/test_modelscope.py && python tests/test_provenance.py && python tests/test_protect.py && python tests/benchmark.py --check
       - name: Build
@@ -38,12 +48,35 @@ jobs:
           (cd mcp-dist && sha256sum trapr-mcp.mcpb) >> SHA256SUMS
           (cd dist && sha256sum *) >> SHA256SUMS
           cat SHA256SUMS
+      - name: Release notes
+        run: |
+          awk -v h="## $VERSION" 'index($0, h) == 1 && (length($0) == length(h) || substr($0, length(h) + 1, 1) == " ") {on = 1; print; next}
+                                  on && /^## / {exit} on {print}' CHANGELOG.md > release-notes.md
+          [ -s release-notes.md ] || { echo "::error::CHANGELOG.md has no '## $VERSION' section"; exit 1; }
+          if head -1 release-notes.md | grep -q "(unreleased)"; then
+            if [ "$PUBLISH" = "true" ]; then echo "::error::CHANGELOG.md still says $VERSION is unreleased"; exit 1; fi
+            echo "::warning::CHANGELOG.md still says $VERSION is unreleased; date it before tagging"
+          fi
+          echo "$(wc -l < release-notes.md) lines of release notes"; cat release-notes.md
       - name: GitHub release
+        if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" trapr.py mcp-dist/trapr-mcp.mcpb SHA256SUMS dist/* \
-            --title "$GITHUB_REF_NAME" --notes-file <(sed -n "/^## ${GITHUB_REF_NAME#v}/,/^## /p" CHANGELOG.md | sed '$d')
+            --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+      - name: Keep the dry run's files
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dry-run
+          retention-days: 7
+          path: |
+            trapr.py
+            mcp-dist/trapr-mcp.mcpb
+            SHA256SUMS
+            dist/*
+            release-notes.md
       - uses: actions/upload-artifact@v7
         with:
           name: mcp-server-json
@@ -55,15 +88,28 @@ jobs:
     permissions:
       contents: read
       id-token: write   # the registry verifies io.github.jaykrishna316/* with this repository's GitHub identity
+    env:
+      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/download-artifact@v7
         with:
           name: mcp-server-json
+      - name: Get the dry run's bundle
+        if: env.PUBLISH != 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: release-dry-run
+          path: dry-run
       - name: Check the released bundle matches server.json
         run: |
           url=$(jq -r '.packages[0].identifier' server.json)
           want=$(jq -r '.packages[0].fileSha256' server.json)
-          curl -fsSL "$url" -o trapr-mcp.mcpb
+          if [ "$PUBLISH" = "true" ]; then
+            curl -fsSL "$url" -o trapr-mcp.mcpb
+          else
+            echo "Dry run: checking the built bundle; a release would serve it from $url"
+            cp dry-run/mcp-dist/trapr-mcp.mcpb trapr-mcp.mcpb
+          fi
           got=$(sha256sum trapr-mcp.mcpb | cut -d' ' -f1)
           [ "$got" = "$want" ] || { echo "::error::bundle sha256 $got does not match server.json $want"; exit 1; }
           jq -r '.name, .version' server.json
@@ -76,6 +122,7 @@ jobs:
       - name: Validate
         run: ./mcp-publisher validate server.json
       - name: Publish to the MCP Registry
+        if: env.PUBLISH == 'true'
         run: |
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish server.json

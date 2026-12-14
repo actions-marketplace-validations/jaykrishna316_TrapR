@@ -77,7 +77,7 @@ ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenanc
   longer drops a canary from that week's hunt.
 - A hunt no longer prints SyntaxWarnings for invalid escapes in the code it downloads to check.
 
-## 1.0.0 (unreleased)
+### Also in 2.0.0: the November review (planned as 1.0.0, never released on its own)
 
 The nine changes from the November review, for accuracy, workflow and adaptability.
 
