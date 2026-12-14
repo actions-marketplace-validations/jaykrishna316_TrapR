@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "trapr",
   "display_name": "TrapR",
-  "version": "0.7.0",
+  "version": "2.0.0",
   "description": "Find out whether code was copied from your projects: signed markers, canaries and fingerprints, checked on your machine.",
   "long_description": "TrapR plants traceable fingerprints in your repositories (HMAC markers, behavioral canaries and structural fingerprints) and keeps the secret key in a private vault on your machine. This extension lets Claude check suspect code against your projects.\n\n**Tools (all read-only):**\n- **trapr_list_vaults**: the projects you configured (never the keys)\n- **trapr_verify**: check a file, folder, git URL or GitHub file URL; graded definitive, strong or moderate\n- **trapr_similarity**: cross-language comparison, a lead for review\n- **trapr_hunt**: a quick search of GitHub code, forks, PyPI and npm\n\nYour vault files never leave your computer, and results never include the key. Create vaults with `trapr protect` (see the README). Requires Python 3.10 or newer.",
   "author": {

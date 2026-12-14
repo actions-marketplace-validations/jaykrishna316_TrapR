@@ -1,0 +1,47 @@
+# Protect a repository with TrapR, run from your PRIVATE vaults repo:
+#
+#   my-vaults/            (private!)
+#   ├── vaults/           protect writes <project>.trapr-vault.md here
+#   └── .github/workflows/
+#       ├── trapr-protect.yml   ← this file (run it from the Actions tab, once per repo)
+#       └── trapr-hunt.yml      the weekly hunt
+#
+# Secret needed: TRAPR_PUSH_TOKEN, a fine-grained personal access token limited to the repositories you
+# protect, with "Contents: Read and write" and "Pull requests: Read and write".
+# The action makes the secret key on GitHub's runner, commits the vault to THIS repo, then opens a pull
+# request with the markers and canaries on the protected repo. TrapR never sees or stores your key.
+
+name: trapr protect
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Repository to protect (owner/name)"
+        required: true
+      license:
+        description: "SPDX license id for headers (e.g. MIT), or empty"
+        required: false
+        default: "MIT"
+      copyright-owner:
+        description: "Copyright holder for the headers"
+        required: false
+
+permissions:
+  contents: write      # to commit the new vault to this repo
+
+concurrency:
+  group: trapr-protect-${{ inputs.repo }}
+  cancel-in-progress: false
+
+jobs:
+  protect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jaykrishna316/TrapR/protect@v2.0.0
+        with:
+          repo: ${{ inputs.repo }}
+          license: ${{ inputs.license }}
+          copyright-owner: ${{ inputs.copyright-owner }}
+          push-token: ${{ secrets.TRAPR_PUSH_TOKEN }}

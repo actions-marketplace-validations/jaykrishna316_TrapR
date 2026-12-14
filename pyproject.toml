@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trapr"
-version = "0.7.0"
+version = "2.0.0"
 description = "Plant traceable fingerprints in your open-source code and hunt for copies, with a CLI or an AI agent."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,7 +24,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-ast = ["tree-sitter>=0.23", "tree-sitter-language-pack>=0.6"]
+ast = ["tree-sitter>=0.23", "tree-sitter-language-pack>=0.6,<2"]
 
 [project.scripts]
 trapr = "trapr:main"

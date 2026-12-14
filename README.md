@@ -15,13 +15,41 @@
 
 Mapmakers used to draw fake "trap streets", roads that don't exist, to prove when someone copied their map. **TrapR** does the same for code.
 
-> **New:** the weekly hunt is on the **[GitHub Marketplace](https://github.com/marketplace/actions/trapr-hunt)**.
-> **New in 0.7.0:** TrapR is an **MCP server**. Claude Code, Claude Desktop, Cursor and other agents can check suspect
-> code against your projects as a tool. See [Use it from your AI agent](#use-it-from-your-ai-agent-mcp).
+> **New in 2.0.0:** ModelScope tests whether AI models can reproduce your code, with five probe strategies,
+> decoy-canary controls, Levels 0 to 3 and a hash-chained experiment log; every finding states how sure it is
+> (definitive, strong or lead); `trapr graph` maps where your code went; `trapr exposure` tracks model results over time;
+> and the protect action protects a repo from your private vaults repo with nothing to download.
+>
+> **New in 1.0.0:** canaries are caught however a copy calls them, suspect repos are graded as a whole, the weekly
+> hunt keeps a findings ledger and opens one issue per new suspect, the merge gate and sync are pinned actions,
+> `trapr doctor` checks your setup, the key can live apart from the vault, TypeScript canaries are checked, and a
+> `trapr.toml` policy and source plugins tune a hunt per project. See the [CHANGELOG](CHANGELOG.md).
+> TrapR is also an **MCP server** for Claude Code, Claude Desktop, Cursor and other agents: see
+> [Use it from your AI agent](#use-it-from-your-ai-agent-mcp).
 
 ## Protect your repo in one minute
 
 Pick whichever way suits you. The tool always runs from **outside** your repo, so nothing of it stays behind.
+
+**0. From your private vaults repo, with nothing to download**
+
+Run the **TrapR protect** action from a private repo you own. It makes the secret key on GitHub's runner, commits
+the vault to your private repo, and opens a pull request with the markers and canaries on the repo you protect.
+TrapR never sees or stores your key.
+
+```yaml
+- uses: actions/checkout@v7
+- uses: jaykrishna316/TrapR/protect@v2.0.0
+  with:
+    repo: you/your-project
+    license: MIT
+    copyright-owner: "Your Name"
+    push-token: ${{ secrets.TRAPR_PUSH_TOKEN }}   # fine-grained: Contents + Pull requests, read and write
+```
+
+Copy [`examples/vaults-repo/.github/workflows/trapr-protect.yml`](examples/vaults-repo/.github/workflows/trapr-protect.yml)
+into your private vaults repo and run it from the Actions tab, once per project. The action refuses to run in a public
+repo, and refuses a repo that's already protected.
 
 **1. Ask your AI coding agent** (Claude Code, Codex, Cursor, Devin…)
 > Set up TrapR on this repo using github.com/jaykrishna316/TrapR
@@ -30,7 +58,7 @@ The agent follows [`AGENTS.md`](AGENTS.md): it confirms the license, runs a dry 
 
 **2. One file, no install**
 ```bash
-curl -fsSLo ~/trapr.py https://raw.githubusercontent.com/jaykrishna316/TrapR/v0.7.0/trapr.py
+curl -fsSLo ~/trapr.py https://raw.githubusercontent.com/jaykrishna316/TrapR/v2.0.0/trapr.py
 cd ~/code/my-project
 python3 ~/trapr.py protect --license MIT --owner "Your Name"
 git diff --stat                     # review, then commit and push
@@ -42,7 +70,7 @@ pip install git+https://github.com/jaykrishna316/TrapR      # or: pipx install g
 trapr protect --license MIT --owner "Your Name"
 ```
 
-Add `pip install tree-sitter tree-sitter-language-pack` for AST fingerprints in non-Python repos.
+Add `pip install tree-sitter "tree-sitter-language-pack<2"` for AST fingerprints in non-Python repos.
 
 One command does everything:
 
@@ -70,6 +98,8 @@ The vault tells the agent which lines to read, which searches to run (`gh`, GitH
 ```bash
 trapr hunt   --vault neo.trapr-vault.md            # GitHub code search + forks + PyPI + npm, verifies every hit
 trapr verify --vault neo.trapr-vault.md <target>   # a file, folder, git URL, or GitHub file URL
+trapr hunt   --vault neo.trapr-vault.md --summary neo-summary.json --graph neo-provenance
+trapr graph  --vault neo.trapr-vault.md --ledger trapr-findings.json   # rebuild the graph from saved summaries
 trapr refresh --vault neo.trapr-vault.md --repo-dir ~/code/neo   # after big changes (same key)
 trapr mark    --vault neo.trapr-vault.md --repo-dir ~/code/neo   # another branch, same key
 trapr similarity --repo-dir ~/code/neo --target <folder|git URL>  # lead finder, works across languages
@@ -78,16 +108,46 @@ trapr similarity --repo-dir ~/code/neo --target <folder|git URL>  # lead finder,
 tokens and distinctive string and number literals are compared separately. It returns a lead for review, never
 proof. Calibrated on 36 unrelated repo pairs with 0 false leads; it misses short ports that share only one or two
 distinctive literals.
-`hunt` searches four places: GitHub code search, your **fork network** (forks aren't in code search; it flags forks that
-removed your LICENSE or stripped markers), and **PyPI and npm** packages with similar names, downloaded and scanned
-safely, never installed. Code search and forks need `GITHUB_TOKEN` or a logged-in `gh`; registries need nothing.
-Pick sources with `--sources code,forks,pypi,npm`.
+`hunt` searches four places by default: GitHub code search, your **fork network** (forks aren't in code search; it
+flags forks that removed your LICENSE or stripped markers), and **PyPI and npm** packages with similar names,
+downloaded and scanned safely, never installed. `crates` (crates.io) is available too. Code search and forks need
+`GITHUB_TOKEN` or a logged-in `gh`; registries need nothing. Pick sources with `--sources code,forks,pypi,npm,crates`.
+
+When a search hit lands in a repo, `hunt` scans the rest of that repo too and **grades the repo as a whole**: a copier
+who spreads your code over many files, or keeps a canary's constants in one file and your structure in another, is a
+strong suspect even when no single file is. `--ledger trapr-findings.json` records every suspect repo and its
+triage state (`trapr triage owner/repo credited|allowed|dismissed|known`), so the next hunt reports only what's new or
+stronger than before.
+
+**Tune a hunt per project** with an optional `trapr.toml` beside the vault ([example](examples/trapr.toml)): trusted
+owners and allowed dependents to leave out, paths to skip, which sources to search, the grade thresholds, and a
+stoplist folder of other people's code whose common patterns shouldn't count. On Python 3.10, write the same keys as
+`trapr.json`. **Add your own source** (GitLab, an internal mirror, a registry TrapR doesn't know) with a plugin file:
+
+```python
+# gitlab_source.py: trapr hunt --vault neo.trapr-vault.md --source-plugin gitlab_source.py --sources code,gitlab
+import trapr
+
+def find(data, token, args, log):
+    findings = []
+    for repo, path, text in my_gitlab_search(data["name"]):      # your code
+        r = trapr.scan_file(text, "." + path.rsplit(".", 1)[-1], data, args.min_score)
+        if r:
+            r.update(suspect=f"gitlab:{repo}: {path}", repo=f"gitlab:{repo}")
+            findings.append(r)
+    log.append(f"| GitLab | {len(findings)} file(s) |")
+    return findings
+
+trapr.register_source("gitlab", find, label="GitLab")
+```
+A plugin is your own code and runs with your permissions, like any script. A source that fails is reported and the
+others still run.
 
 **Option C: every week, automatically, with an email.** Use the **[TrapR hunt Action from the GitHub Marketplace](https://github.com/marketplace/actions/trapr-hunt)**. Keep your vaults in one **private** repo and add the workflow from
 [`examples/vaults-repo`](examples/vaults-repo/.github/workflows/trapr-hunt.yml):
 
 ```yaml
-- uses: jaykrishna316/TrapR@v0.7.0
+- uses: jaykrishna316/TrapR@v2.0.0
   with:
     vaults: "vaults/*.trapr-vault.md"
     search-token: ${{ secrets.TRAPR_SEARCH_TOKEN }}   # fine-grained PAT, public read
@@ -95,8 +155,10 @@ Pick sources with `--sources code,forks,pypi,npm`.
 
 On your schedule (the example runs every Sunday) it hunts with **every vault in the repo**, so a new project is
 covered as soon as you add its vault. It writes **one report per project**, uploads them, and comments on a single
-**"TrapR weekly hunt"** issue with a row per project, all clear or not. When there's definitive or strong evidence it
-also opens a separate issue. GitHub emails both to you, so a quiet week still lands in your inbox.
+**"TrapR weekly hunt"** issue with a row per project, all clear or not. Each **new** suspect repo gets its own issue,
+once; label it `trapr:credited`, `trapr:allowed` or `trapr:dismissed` (or close it) and the next hunt reads that
+decision into the ledger, which the action commits back to the vaults repo. A triaged repo is raised again only if
+the evidence grows. GitHub emails you, so a quiet week still lands in your inbox.
 
 Your tokens stay put: the search token goes only into API request headers, never into logs, reports or issues,
 and the issues are posted with the repository's own `GITHUB_TOKEN`. The action refuses to run in a public
@@ -148,18 +210,51 @@ Suspect code runs only inside TrapR's sanitized harness, and results mark third-
 data. `protect`, `refresh`, `mark` and `probe-models` aren't exposed. Keep the server local (stdio): it reads your
 vaults.
 
-## Did an AI model learn your code?
+## Did an AI model learn your code? (ModelScope)
 
 ```bash
-trapr probe-models --vault neo.trapr-vault.md                                  # every local Ollama model
-trapr probe-models --vault neo.trapr-vault.md --provider openai --model <model>  # any OpenAI-compatible API
-trapr probe-models --vault neo.trapr-vault.md --provider anthropic --model <model>
+trapr probe-models --vault neo.trapr-vault.md                          # every local Ollama model, signature prompts
+trapr probe-models --vault neo.trapr-vault.md --strategy all           # all five strategies
+trapr probe-models --vault neo.trapr-vault.md --provider vllm          # or lmstudio, or any --base-url on your network
+trapr probe-models --vault neo.trapr-vault.md --provider openai --model <model> --allow-cloud
+trapr exposure     --vault neo.trapr-vault.md                          # history per model, across every run
 ```
 
-Each model sees only a canary's signature and docstring and is asked to finish it. Its answer runs on the six secret
-probes. Without having seen your code, the chance of matching all six is about 1 in 2^186, so a match is definitive:
-the model saw your code in training, or fetched it live. A miss proves nothing; most models won't memorize one repo.
-Works with Ollama, LM Studio, vLLM, OpenRouter, OpenAI, Groq, Anthropic, and anything OpenAI-compatible (`--base-url`).
+ModelScope asks each model to reproduce a canary from limited information, runs what it writes on the canary's
+secret probes in the sandbox, and grades the result:
+
+| Level | Meaning |
+|---|---|
+| 3 | Definitive secret-probe match plus verbatim constants or near-verbatim code |
+| 2 | Two or more secret probes or secret constants reproduced |
+| 1 | Same kind of algorithm, or one probe or constant: could be general knowledge |
+| 0 | Code ran, nothing reproduced. Not proof the model never saw your code |
+
+- **Strategies:** `signature` (default), `description` (purpose only, no signature), `context` (a call site),
+  `cross-language` (a Python canary asked for in JavaScript and TypeScript, and so on) and `progressive` (name, then
+  signature, docstring, call site, then a skeleton with every secret constant masked; the report gives the first stage
+  that reproduced it). The skeleton shows the function's shape, so at that stage only a secret probe or constant
+  counts: a reply that just follows the skeleton stays at Level 0. Each comes with two prompt templates, with and
+  without your project's name.
+- **Controls:** every run mints a throwaway decoy canary. Shown in full and asked to repeat it, a model that can't is
+  marked inconclusive instead of clean (positive control). Every reply is also scored against the decoy; a match there
+  means a leak, and the reply is invalid (negative control).
+- **Records:** every probe goes to `<name>.modelscope/experiments.jsonl` next to the vault: prompt, settings, model
+  version, the raw reply and its hash (`--no-raw` keeps only the hash), scores, controls and a stable experiment id.
+  Each line holds the hash of the one before, so `--check-log` detects an edited or removed record. `--rerun RUN_ID`
+  repeats a run exactly; `--compare` and `trapr exposure` show the history: per model, the strongest result and when it
+  was first seen, the latest result, the trend, how many repeated experiments gave the same answer, and the command
+  that reproduces it.
+- **What leaves your machine:** nothing, with Ollama, vLLM, LM Studio or a server on your private network. A cloud
+  endpoint needs `--allow-cloud`, and TrapR first prints what is sent (signatures, docstrings, call sites, masked
+  skeletons, your project name, the decoy) and what never is (your key, the secret probes and their outputs, the real
+  canary bodies). API keys are never stored.
+- **Providers:** built in are `ollama`, `vllm`, `lmstudio`, `openai` (any OpenAI-compatible API: OpenAI, OpenRouter,
+  Groq, Together…) and `anthropic`. Add one with `--provider-plugin myprov.py`, a file that calls
+  `trapr.register_provider("name", chat_fn, base_url=…)`.
+
+A Level 2 or 3 shows the model can reproduce your code. It doesn't settle where it learned it: a model with web or
+repository access may have fetched it live.
 
 ## Prove when your traps existed
 
@@ -175,17 +270,29 @@ Every new file should carry a build reference before it reaches main. Two pieces
 holds the key:
 
 1. In the protected repo, add the check `trapr gate-workflow` prints and make **trapr-gate** a required
-   status check. It fails while any source file lacks a build reference.
-2. In your private vaults repo, add [`trapr-sync.yml`](examples/vaults-repo/trapr-sync.yml) and
-   [`trapr_sync.py`](examples/vaults-repo/trapr_sync.py), list your repos in `trapr-sync.json`, and give it a
-   fine-grained token with write access to them. When the gate fails, the sync marks the pull request's
-   branch with a comment-only commit and the check passes. It also keeps the vault's fingerprints current.
+   status check. It calls TrapR's pinned gate action (`jaykrishna316/TrapR/gate@v2.0.0`) and fails while any
+   source file lacks a build reference. `--inline` prints a self-contained workflow instead.
+2. In your private vaults repo, add [`trapr-sync.yml`](examples/vaults-repo/trapr-sync.yml), list your repos in
+   `trapr-sync.json`, and give it a fine-grained token with write access to them. It calls TrapR's pinned sync
+   action (`jaykrishna316/TrapR/sync@v2.0.0`), so there's no script to copy or keep up to date. When the gate fails,
+   the sync marks the pull request's branch with a comment-only commit and the check passes. It also keeps the
+   vault's fingerprints current.
 
 ```bash
 trapr gate-workflow --vault neo.trapr-vault.md --vaults-repo you/trapr-vaults --branch main > .github/workflows/trapr-gate.yml
+trapr doctor --vault neo.trapr-vault.md --vaults-repo you/trapr-vaults   # checks the whole setup, changes nothing
 ```
-Pull requests from forks can't be marked by the bot (it can't push to someone else's fork): mark those
-locally with `trapr mark` before merging.
+Pull requests from forks can't be marked by the bot (it can't push to someone else's fork). The gate says so in a
+warning on the pull request and doesn't block it; mark the files locally with `trapr mark` before merging.
+
+`trapr doctor` checks that the vault loads and has its key, that the protected repo has the gate workflow at the
+current version and requires it, that the vaults repo is private, and when the last sync and hunt ran. In a workflow it
+writes GitHub annotations and a step summary; `--strict` fails on warnings.
+
+**Keep the key apart from the vault** if you like: `protect --split-key` (or `trapr split-vault` for an existing
+vault) writes the key to `<vault>.trapr-key`, and every command finds it there, in `--key`, `TRAPR_KEY` or
+`TRAPR_KEY_FILE`. The vault alone can still hunt and verify; signing new markers needs the key. The sync action takes
+the key as a secret (`key:`), so the vaults repo never stores it.
 
 **TrapR protects itself.** The `# build-id: 8113f5bb-…` line at the top of `trapr.py` is TrapR's own marker, and this
 repo runs the same gate. It's a comment: copying TrapR under the MIT license is fine, just keep the attribution.
@@ -194,8 +301,8 @@ repo runs the same gate. It's a comment: copying TrapR under the MIT license is 
 
 | Layer | Survives | Grade when it fires |
 |---|---|---|
-| **Signed marker**: HMAC of the file path under your key | copy-paste, forks, moved files | 🔴 Definitive |
-| **Canary behavior**: 6 secret probes → 6 secret outputs per canary (≈1 in 2^186 by chance) | renaming, restyling, `reduce`/`forEach`/`while` rewrites, class methods with class constants, **porting to another language**, broken imports around it | 🔴 Definitive |
+| **Signed marker**: HMAC of the file path under your key | copy-paste, forks, moved files | 🔴 Definitive with some of the file's code · 🟠 Strong alone |
+| **Canary behavior**: 6 secret probes → 6 secret outputs per canary (≈1 in 2^186 by chance) | renaming, restyling, `reduce`/`forEach`/`while` rewrites, class methods with class constants, **porting to another language** (checked in Python, JavaScript and TypeScript), a different bucket count, a one-argument wrapper with the modulus built in, broken imports around it | 🔴 Definitive |
 | **Canary constants**: each canary's secret constants, hex or decimal | rewrites that keep the math | 🟠 Strong |
 | **Token winnowing**: MOSS's algorithm over normalized tokens | renamed identifiers, stripped comments/markers, reordering | 🟠 Strong ≥60% · 🟡 Moderate ≥35% |
 | **AST winnowing**: tree shapes in language-neutral classes | `for`↔`while`, `+=`↔`= x +`, reformatting | same as above |
@@ -206,6 +313,19 @@ data (tool schemas, config tables) and fingerprints shared by many of your own f
 every project.
 
 **Make the canaries load-bearing.** `protect` prints an import and a real use for each (a rollout check, an avatar colour, a worker pick, an ETag). Wire them in, so a copier can't delete them without breaking their code, and has to find and rewrite every one.
+
+## How sure is a finding?
+
+Every finding in a report carries its confidence tier, the pieces of evidence behind it, and what it does and
+doesn't show:
+
+| Tier | Rests on | Chance of a coincidence |
+|---|---|---|
+| 🔴 Definitive: cryptographic match | a marker with its file's code, or a canary's secret behavior: both need your key | stated, e.g. about 1 in 2^124 for 4 of 6 canary probes |
+| 🟠 Strong: structural or partial match | close structure, copied functions, two secret constants, a marker without its code, a repo-wide pattern | not claimed: structure has no exact bound |
+| 🟡 Lead: weak similarity | moderate similarity only | not claimed: compare by hand |
+
+Hunt summaries count findings per tier, MCP results include the tier, and ModelScope results use the same scale.
 
 ## Tested on Neo and Braxis
 
@@ -250,9 +370,16 @@ protected projects and against each other: **no false positives**. Five of those
 settings were final. With renamed, reformatted Neo functions pasted into those projects' files, three functions were
 caught 83% of the time and a single function about half the time; very short functions stay below the evidence floor.
 
-Test suites: `python3 tests/test_trapr.py` (50 checks), `python3 tests/test_similarity.py` (cross-language),
+Since 1.0.0 the benchmark also protects 8 small modules (a constants table, short helpers) against all 451 other
+standard-library modules, and npm's own JavaScript against 109 unrelated npm files: every disguised copy caught, no
+false positives.
+
+Test suites: `python3 tests/test_trapr.py` (53 checks), `python3 tests/test_similarity.py` (cross-language),
 `python3 tests/test_constants.py` (canary-constant false positives), `python3 tests/test_units.py` (function
-matching) and `python3 tests/test_mcp.py` (the MCP server, both protocol eras). The main suite covers mocked GitHub search and forks, malicious archives,
+matching), `python3 tests/test_mcp.py` (the MCP server, both protocol eras), `python3 tests/test_canary_forms.py`
+(canary call forms and TypeScript), `python3 tests/test_grades.py` (corroborated grades), `python3 tests/test_hunt.py`
+(repo-level grading and the ledger), `python3 tests/test_workflow.py` (gate, sync, doctor, split key) and
+`python3 tests/test_policy.py` (policy and source plugins). The main suite covers mocked GitHub search and forks, malicious archives,
 three model-API wire formats, a timestamp proof parsed by the official OpenTimestamps library, and all 1,152 canary
 kind × style combinations. CI runs it on Python 3.10–3.14, with and without tree-sitter, and passes on all 10 jobs.
 
@@ -268,7 +395,7 @@ Checking a canary means running suspect code, so TrapR **never imports the suspe
 - constants whose values make no calls
 - absolute imports
 
-Every top-level statement that would execute something is dropped. The result runs in a subprocess with a memory cap, a 2-second limit per call, an empty environment, and a temp directory. This is defense in depth, not a perfect sandbox: for unattended `hunt` runs, use a container or CI.
+Every top-level statement that would execute something is dropped. The result runs in a subprocess with a memory cap, a 2-second limit per function, an empty environment, and a temp directory. JavaScript and TypeScript run under Node's permission model when the installed Node supports it, which blocks file writes, child processes and network workers. This is defense in depth, not a perfect sandbox: for unattended `hunt` runs, use a container or CI.
 
 ## Options
 
@@ -283,13 +410,27 @@ protect  --license MIT --owner "Name"     SPDX headers (omit for markers only)
          --exclude-owner myorg            extra owners to ignore in results (repeatable)
          --vault PATH                     default: ../<repo>.trapr-vault.md
          --no-markers --no-spdx --dry-run --force
-hunt     --sources code,forks,pypi,npm --max-queries 40 --max-forks 300 --max-packages 15
+         --split-key                      write the key beside the vault, not in it
+hunt     --sources code,forks,pypi,npm,crates --max-queries 40 --max-forks 300 --max-packages 15
          --pause 7                        (code search allows ~10 requests/minute)
-probe-models --provider ollama|openai|anthropic --model NAME --base-url URL --samples 3
+         --ledger FILE --summary FILE     record suspect repos; report only new ones
+         --expand-repos 10 --expand-files 80   scan the rest of each suspect repo
+         --policy trapr.toml --source-plugin FILE
+triage   owner/repo credited|allowed|dismissed|known   --ledger FILE   (or --from-issues FILE)
+doctor   --vault … --vaults-repo you/trapr-vaults --strict
+gate-workflow --inline --action-ref REF   gate-check --ptag … --strict
+split-vault  --vault … [--key-out PATH]
+hunt     --graph PATH                     also write a provenance graph (PATH.json, .md with Mermaid, .dot)
+graph    --summary FILE --ledger FILE --out PATH   repos, forks, packages and AI models your code reached
+probe-models --provider ollama|vllm|lmstudio|openai|anthropic --model NAME --base-url URL --samples 2
+         --strategy signature|description|context|cross-language|progressive|all   --canary NAME
+         --allow-cloud --no-raw --no-controls --provider-plugin FILE
+         --compare --rerun RUN_ID --check-log
+exposure --vault …                        AI exposure history per model
 timestamp    --swh                        also ask Software Heritage to archive the public repo
 ```
 
-**Dependencies:** none (Python 3.10+). Optional `pip install tree-sitter tree-sitter-language-pack` adds AST fingerprints for 18 languages and JS canary verification. Node.js is needed to run JS canary checks.
+**Dependencies:** none (Python 3.10+). Optional `pip install tree-sitter "tree-sitter-language-pack<2"` adds AST fingerprints for 18 languages and finer JavaScript parsing. Node.js is needed to run JS canary checks (without tree-sitter, top-level functions are still checked), and Node 22.6+ for TypeScript.
 
 ## Security model: what a copier who has read this README can do
 
@@ -304,7 +445,10 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 
 ## Honest limits
 
-- **Markers are visible.** A careful copier strips them, which is why the canary and structural layers exist.
+- **Markers are visible.** A careful copier strips them, which is why the canary and structural layers exist. A
+  marker quoted without any of its file's code (in an issue, a notice) is Strong, not Definitive.
+- **Canary behavior is checked in Python, JavaScript and TypeScript only.** A port to Go, Java, Rust or C# is still
+  caught by its constants (Strong) but not run; running those safely needs a sandboxed toolchain per language.
 - **A full reimplementation of non-canary code can get below the threshold.** Structural matching catches lazy and medium-effort disguise. The canary catches anything short of replacing the algorithm.
 - **Very short copied functions aren't evidence.** A function needs enough distinctive code to tell it apart from
   coincidence; one copied single function is caught about half the time on real code. Vaults made before 0.6.0 gain
@@ -313,7 +457,13 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 - **Lead queries** (distinctive strings and identifiers) also match legitimate users of your project. They are leads, not evidence.
 - **Model probes only catch memorization or live retrieval.** A model trained on your repo but unable to recite the
   canary passes. That's the expected outcome for most models and one repo; nothing today can prove that case.
-- **Model probes have run live against Ollama, but not yet against cloud APIs.** Please report problems.
+- **ModelScope has run live against Ollama only.** vLLM, LM Studio and cloud APIs are tested against fake servers
+  that speak their APIs, not yet against the real services. Please report problems.
+- **A model's level is about the prompts tried.** A model that reproduces the canary only with tools or a longer
+  context than ModelScope gives it shows as Level 0 or 1.
+- **The provenance graph shows what TrapR searched.** It links your repo to the forks, repos, packages and models a
+  hunt or ModelScope found, and links forks and packages to their parents where GitHub or the registry says so. It
+  doesn't show private copies, sources TrapR doesn't search, or who copied from whom between two suspects.
 - **`similarity` misses short ports** that share only one or two distinctive literals. It's precision-first on purpose.
 - **The vault is large** (about 290 KB for Braxis and 910 KB for Neo with function matching) because it carries fingerprints. Agents are told to read only the first few hundred lines.
 - **Lose the vault and you lose the proof.** Back it up. With `--force`, `protect` makes a new key and the old markers become unprovable.
@@ -332,11 +482,12 @@ What TrapR adds is the **maintainer-side workflow**: one command to plant everyt
 
 ## Roadmap
 
-- crates.io, Go modules and Maven scanning
-- More canary types (string normalizers, checksums) and TypeScript behavior verification
+- Go modules and Maven scanning (crates.io is in 1.0.0; more can be added as source plugins)
+- Canary behavior checks for Go, Java, Rust and C# in a sandboxed toolchain
+- More canary types (string normalizers)
 - A cross-project vault index for one-command hunts across all your repos
 - MCP tools that change files (`mark`, `refresh`), behind an explicit confirmation
-- The merge gate as its own Marketplace Action (the hunt Action is [already listed](https://github.com/marketplace/actions/trapr-hunt))
+- The merge gate (`gate/`, in 1.0.0) listed as its own Marketplace Action
 - Function-level matching for the cross-language `similarity` command (verify and hunt have it since 0.6.0)
 - More places to hunt: grep.app and Sourcegraph public search, GitLab, Bitbucket
 

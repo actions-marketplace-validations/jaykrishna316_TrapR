@@ -1,0 +1,87 @@
+name: "TrapR gate"
+description: "Check that every source file carries a TrapR build reference, and ask your private sync to mark the ones that don't."
+author: "Jayakrishna Ichapurapu"
+branding:
+  icon: "shield"
+  color: "orange"
+
+# Use in the PROTECTED repo, after actions/checkout. It needs no secret except the optional dispatch token,
+# and it holds none: the project tag it checks for is already in every marked file.
+inputs:
+  ptag:
+    description: "The project's 8-character tag (in every marker; `trapr gate-workflow` fills it in)."
+    required: true
+  include:
+    description: "Comma-separated hidden or tool folders that are marked too, e.g. .claude"
+    default: ""
+  vaults-repo:
+    description: "owner/name of your PRIVATE vaults repo, whose trapr-sync workflow marks files."
+    default: ""
+  dispatch-token:
+    description: "Optional fine-grained token on the vaults repo with only Actions: Read and write. With it, unmarked files are marked at once; without it, the scheduled sync does it."
+    default: ""
+  fail-fork-prs:
+    description: "Fail pull requests from forks with unmarked files. Off by default: the sync can't push to a fork, so such a check could never pass; the files are marked after the merge instead."
+    default: "false"
+
+outputs:
+  missing:
+    description: "Number of tracked source files without a build reference."
+    value: ${{ steps.check.outputs.missing }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check build references
+      id: check
+      shell: bash
+      env:
+        PTAG: ${{ inputs.ptag }}
+        INCLUDE: ${{ inputs.include }}
+        TOOL: ${{ github.action_path }}/../trapr.py
+      run: python3 "$TOOL" gate-check --ptag "$PTAG" --include-dir "$INCLUDE"
+
+    - name: Ask the private sync to mark this pull request
+      if: ${{ steps.check.outputs.missing != '0' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && inputs.vaults-repo != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.dispatch-token }}
+        VAULTS: ${{ inputs.vaults-repo }}
+        PR: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        if [ -z "$GH_TOKEN" ]; then echo "No dispatch token; the scheduled sync will mark it."; exit 0; fi
+        ref=$(gh api "repos/$VAULTS" --jq .default_branch) || { echo "::warning::The dispatch token can't see $VAULTS. Give it access to that repo with Actions: Read and write."; exit 1; }
+        gh api -X POST "repos/$VAULTS/actions/workflows/trapr-sync.yml/dispatches" -f ref="$ref" -f "inputs[pr]=$PR" -f "inputs[repo]=$REPO"
+        echo "Asked $VAULTS to mark this pull request."
+
+    - name: After a push, ask the private sync to mark new files and update the vault
+      if: ${{ github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'Add TrapR build references') && inputs.vaults-repo != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.dispatch-token }}
+        VAULTS: ${{ inputs.vaults-repo }}
+        REPO: ${{ github.repository }}
+      run: |
+        if [ -z "$GH_TOKEN" ]; then echo "No dispatch token; the scheduled sync will do it."; exit 0; fi
+        ref=$(gh api "repos/$VAULTS" --jq .default_branch) || { echo "::warning::The dispatch token can't see $VAULTS. Give it access to that repo with Actions: Read and write."; exit 1; }
+        gh api -X POST "repos/$VAULTS/actions/workflows/trapr-sync.yml/dispatches" -f ref="$ref" -f "inputs[repo]=$REPO"
+        echo "Asked $VAULTS to sync this repo."
+
+    - name: Pull request from a fork
+      if: ${{ steps.check.outputs.missing != '0' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && inputs.fail-fork-prs != 'true' }}
+      shell: bash
+      env:
+        MISSING: ${{ steps.check.outputs.missing }}
+      run: echo "::warning::$MISSING file(s) in this fork's pull request have no TrapR build reference. The sync can't push to a fork, so it marks them on the guarded branch after the merge. Passing."
+
+    - name: Fail until every file is marked
+      if: ${{ steps.check.outputs.missing != '0' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && inputs.fail-fork-prs != 'true') }}
+      shell: bash
+      env:
+        MISSING: ${{ steps.check.outputs.missing }}
+      run: |
+        echo "::error::$MISSING file(s) have no TrapR build reference yet. TrapR's sync adds them with a comment-only commit; this check re-runs on that push."
+        exit 1

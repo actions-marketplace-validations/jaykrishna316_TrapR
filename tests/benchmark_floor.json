@@ -4,5 +4,10 @@
   "reordered": {"recall": 1.0},
   "partial": {"recall": 0.55},
   "single": {"recall": 0.85},
-  "UNRELATED (false positives)": {"moderate+": 0}
+  "UNRELATED (false positives)": {"moderate+": 0},
+  "small stripped": {"recall": 1.0},
+  "small renamed": {"recall": 1.0},
+  "UNRELATED to small originals": {"moderate+": 0},
+  "js stripped": {"recall": 1.0},
+  "UNRELATED JavaScript": {"moderate+": 0}
 }

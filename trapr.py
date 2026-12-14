@@ -16,14 +16,16 @@ Later, from anywhere:
 
     python3 trapr.py hunt   --vault ../myproj.trapr-vault.md        # automated GitHub search
     python3 trapr.py verify --vault ../myproj.trapr-vault.md URL    # check one suspect
-    python3 trapr.py probe-models --vault ../myproj.trapr-vault.md  # did an AI model learn your code?
+    python3 trapr.py probe-models --vault ../myproj.trapr-vault.md  # ModelScope: can AI models reproduce your code?
+    python3 trapr.py exposure --vault ../myproj.trapr-vault.md      # model-probe history, per model
+    python3 trapr.py graph --vault ../myproj.trapr-vault.md         # where your code went: repos, forks, packages
     python3 trapr.py timestamp --vault ../myproj.trapr-vault.md     # prove when your traps existed
     python3 trapr.py refresh --vault ../myproj.trapr-vault.md       # after big code changes
 
 Or open the vault in Claude Code (or any agent with GitHub access) and say:
 "Follow the playbook in this file."
 
-Zero dependencies (Python 3.10+). Optional: `pip install tree-sitter tree-sitter-language-pack`
+Zero dependencies (Python 3.10+). Optional: `pip install tree-sitter "tree-sitter-language-pack<2"`
 adds AST fingerprints for non-Python languages; Node.js lets it verify JavaScript canaries.
 """
 from __future__ import annotations
@@ -36,6 +38,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -47,10 +50,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections import Counter
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "2.0.0"
 
 try:
     from tree_sitter_language_pack import get_parser as _ts_parser
@@ -260,7 +264,7 @@ def ast_tokens(text: str, ext: str) -> list[str]:
                     return
                 for ch in pyast.iter_child_nodes(n):
                     walk(ch)
-            walk(pyast.parse(text))
+            walk(_py_parse(text))
             return out
     except Exception:
         pass
@@ -285,11 +289,19 @@ UNIT_MODERATE = 8     # matched fingerprints across functions of one original fi
 UNIT_STRONG = 40      # ... and for Strong (needs 2+ functions)
 
 
+
+def _py_parse(text: str):
+    """ast.parse without SyntaxWarnings: a hunt parses other people's code, and their invalid escapes are not ours."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return pyast.parse(text)
+
+
 def code_units(text: str, ext: str) -> list[str]:
     """Source of every function or method: Python via ast, brace languages by matching braces."""
     if ext == ".py":
         try:
-            tree = pyast.parse(text)
+            tree = _py_parse(text)
         except (SyntaxError, ValueError):
             return []
         return [seg for n in pyast.walk(tree) if isinstance(n, (pyast.FunctionDef, pyast.AsyncFunctionDef))
@@ -571,7 +583,7 @@ def _py_safe(body, names, prefix=""):
             keep.append(n)
             if isinstance(n, pyast.FunctionDef):
                 npos = len(a.posonlyargs) + len(a.args) - (1 if prefix else 0)
-                if npos >= 2 or a.vararg:
+                if npos >= 1 or a.vararg:     # one argument too: a copy may build the bucket count in
                     names.append(prefix + n.name)
         elif isinstance(n, pyast.ClassDef):
             if any(not isinstance(b, (pyast.Name, pyast.Attribute)) for b in n.bases):
@@ -616,11 +628,58 @@ def _py_isolate(body: list) -> list:
     return out
 
 
+TS_EXT = {".ts", ".mts", ".cts"}   # Node strips their types itself; .tsx (JSX) isn't supported
+_JS_SIG = re.compile(
+    r"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*(?P<f>[A-Za-z_$][\w$]*)\s*(?:<[^<>(){}]*>)?\s*"
+    r"\((?P<fa>[^()]*)\)\s*(?::\s*[^{};=()]+)?\{"
+    r"|(?:export\s+)?(?:const|let|var)\s+(?P<v>[A-Za-z_$][\w$]*)\s*(?::\s*[^=;{}()]+)?=\s*(?:async\s+)?"
+    r"(?:function\s*[\w$]*\s*\((?P<va>[^()]*)\)|\((?P<aa>[^()]*)\)\s*(?::\s*[^={};()]+)?=>)\s*(?::\s*[^{};()]+)?\{")
+
+
+def _js_fallback(text: str) -> tuple[str, list[str]]:
+    """JavaScript/TypeScript function extraction without tree-sitter: top-level function declarations and
+    `const f = function/arrow` with a braced body, nothing else. It is deliberately strict, because what it keeps
+    gets run: no parentheses in parameter lists (so no calls in default values), and a segment is dropped if it
+    holds anything this simple scanner can't read safely (a slash, which may start a regex or comment; a
+    backtick template; a backslash escape; HTML-comment tokens). Classes are skipped: their static fields run
+    when the class is defined."""
+    clean = strip_comments(text, ".js")
+    masked = _STR_MASK.sub(lambda m: m.group()[0] + "x" * (len(m.group()) - 2) + m.group()[-1], clean)
+    keep, names = [], []
+    depth, i = 0, 0
+    while i < len(masked):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (i == 0 or not (masked[i - 1].isalnum() or masked[i - 1] in "_$.")):
+            m = _JS_SIG.match(masked, i)
+            if m:
+                params = m.group("fa") or m.group("va") or m.group("aa") or ""
+                d, j = 1, m.end()
+                while j < len(masked) and d:
+                    d += {"{": 1, "}": -1}.get(masked[j], 0)
+                    j += 1
+                seg = clean[i:j]
+                if not d and not re.search(r"\bnew\b", params) and not any(t in seg for t in ("/", "`", "\\", "<!--", "-->")):
+                    seg = re.sub(r"^export\s+(?:default\s+)?", "", seg)
+                    seg = re.sub(r"^(?:const|let)\b", "var", seg)
+                    keep.append(f"try {{ {seg} }} catch (e) {{}}" if seg.startswith("var") else seg)
+                    names.append(m.group("f") or m.group("v"))
+                i = j
+                continue
+        i += 1
+    return "\n".join(keep), names
+
+
 def harness(text: str, ext: str) -> tuple[str, list[str]]:
     names: list[str] = []
+    if ext in TS_EXT or (ext in JS_EXT and not HAVE_TS):
+        return _js_fallback(text)
     if ext == ".py":
         try:
-            tree = pyast.parse(text)
+            tree = _py_parse(text)
             tree.body = _py_isolate(_py_safe(tree.body, names))
             return pyast.unparse(pyast.fix_missing_locations(tree)), names
         except Exception:
@@ -665,10 +724,37 @@ import json, sys, signal
 try:                                   # memory cap (POSIX only; Windows relies on the process timeout)
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))      # no file can grow
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)          # ...and a write fails instead of killing the run
+    resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))      # no new processes or threads
 except Exception:
     pass
 HAS_TIMER = hasattr(signal, "setitimer")
 d = json.load(sys.stdin)
+# Modules hash-like code commonly uses, loaded now: once the guard below is on, nothing new can be read from disk.
+for _m in ("hashlib", "zlib", "binascii", "struct", "math", "functools", "itertools", "collections", "operator",
+           "typing", "re", "string", "random", "enum", "dataclasses", "abc", "numbers", "decimal", "fractions",
+           "base64", "bisect", "heapq", "copy", "datetime", "time", "unicodedata", "array", "codecs"):
+    try:
+        __import__(_m)
+    except Exception:
+        pass
+# The guard: an audit hook (it can't be removed once added) refuses files, processes, sockets, native code and
+# new imports. It is a strong second layer on top of the separate process, not a full sandbox.
+_DENY = ("open", "os.", "subprocess.", "socket.", "shutil.", "ctypes.", "_ctypes.", "sys.addaudithook",
+         "sys.setprofile", "sys.settrace", "sys.remote_exec", "sys._current_frames", "code.__new__", "marshal.",
+         "pickle.", "urllib.", "http.", "ftplib.", "smtplib.", "imaplib.", "poplib.", "nntplib.", "telnetlib.",
+         "webbrowser.", "winreg.", "msvcrt.", "_winapi.", "sqlite3.", "glob.", "pty.", "fcntl.", "mmap.",
+         "resource.", "syslog.", "tempfile.", "cpython.", "gc.get_", "builtins.input", "shelve.", "dbm.")
+_loaded = sys.modules
+def _guard(event, args):
+    if event == "import":
+        if args and args[0] in _loaded:
+            return
+        raise ImportError("blocked by the TrapR sandbox: import " + str(args[0] if args else ""))
+    if event.startswith(_DENY):
+        raise RuntimeError("blocked by the TrapR sandbox: " + event)
+sys.addaudithook(_guard)
 ns = {"__name__": "trapr_harness"}
 exec(compile(d["src"], "<suspect>", "exec"), ns)
 def _alarm(*a): raise TimeoutError()
@@ -677,9 +763,9 @@ if HAS_TIMER:
 for name in d["names"]:
     try:
         parts = name.split(".")
-        res = []
+        forms = {}
         if HAS_TIMER:
-            signal.setitimer(signal.ITIMER_REAL, 2.0)   # 2 s budget per function, all probes included
+            signal.setitimer(signal.ITIMER_REAL, 2.0)   # 2 s budget per function, all forms and probes included
         try:
             if len(parts) == 1:
                 fn = ns[parts[0]]
@@ -689,68 +775,263 @@ for name in d["names"]:
                     fn = getattr(object.__new__(cls), parts[1])
                 except Exception:
                     fn = getattr(cls, parts[1])
-            for k in d["probes"]:
-                res.append(int(fn(k, d["mod"])))
+            # f(key, n) at each bucket count, then f(key) for copies that build the bucket count in
+            calls = [("m:%d" % m, (lambda k, m=m: fn(k, m))) for m in d["mods"]]
+            if d.get("one"):
+                calls.append(("one", lambda k: fn(k)))
+            for form, call in calls:
+                try:
+                    forms[form] = [int(call(k)) for k in d["probes"]]
+                except TimeoutError:
+                    raise
+                except Exception:
+                    pass
+        except TimeoutError:
+            pass
         finally:
             if HAS_TIMER:
                 signal.setitimer(signal.ITIMER_REAL, 0)
-        print(json.dumps({name: res}), flush=True)   # stream: a later hang can't hide earlier results
+        if forms:
+            print(json.dumps({name: forms}), flush=True)   # stream: a later hang can't hide earlier results
     except BaseException:
         pass
 '''
 _JS_RUNNER = r'''
+// Suspect code runs in a fresh V8 context that holds nothing of Node's: no process, require, fetch, timers or
+// Buffer, no eval or new Function, no dynamic import(). Only strings go in and only a JSON string comes out, so
+// the suspect never touches an object from this script. Node's permission model is the outer layer (no files,
+// processes, workers or native addons); this context is what keeps the network out of reach.
+const vm = require("node:vm");
+const IDENT = /^[A-Za-z_$][\w$]*$/;
+// What hash code commonly reaches for outside the language itself, written in plain JS inside the context
+// (handing in Node's own objects would hand the suspect a way back out).
+const PRELUDE = `(function () {
+  const utf8 = s => { s = String(s); const out = [];
+    for (let i = 0; i < s.length; i++) { let c = s.charCodeAt(i);
+      if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { const d = s.charCodeAt(i + 1);
+        if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } }
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | c >> 6, 0x80 | c & 63);
+      else if (c < 0x10000) out.push(0xe0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+      else out.push(0xf0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63); }
+    return new Uint8Array(out); };
+  globalThis.TextEncoder = class TextEncoder { get encoding() { return "utf-8"; } encode(s = "") { return utf8(s); } };
+  globalThis.Buffer = { from: (x) => typeof x === "string" ? utf8(x) : Uint8Array.from(x),
+                        byteLength: (x) => utf8(x).length };
+})();`;
+const BODY = `(function () {
+  const d = JSON.parse(globalThis.__trapr_in);
+  const parts = d.name.split(".");
+  let fn, self;
+  if (parts.length === 1) {
+    fn = (function () { %SRC%
+;return %NAME%; })();
+  } else {   // a method: call it on a bare instance (no constructor), or as a static
+    const C = (function () { %SRC%
+;return %NAME%; })();
+    self = Object.create(C.prototype);
+    fn = C.prototype[parts[1]] || C[parts[1]];
+    if (fn === C[parts[1]]) self = C;
+  }
+  if (typeof fn !== "function") return "{}";
+  const calls = d.mods.map(m => ["m:" + m, k => fn.call(self, k, m)]);
+  if (d.one) calls.push(["one", k => fn.call(self, k)]);
+  const forms = {};
+  for (const [form, call] of calls) {
+    try {
+      forms[form] = d.probes.map(k => { const v = call(k);
+        if (typeof v !== "number" && typeof v !== "bigint") throw 0;
+        const n = Number(v); if (!Number.isFinite(n)) throw 0; return n; });
+    } catch (e) {}
+  }
+  return JSON.stringify(forms);
+})()`;
 let data = "";
 process.stdin.on("data", c => data += c).on("end", () => {
-  const d = JSON.parse(data), out = {};
+  const d = JSON.parse(data);
+  let src = d.src;
+  if (d.lang === "ts") {   // Node 22.13+ strips TypeScript types itself; no compiler needed
+    try { src = require("node:module").stripTypeScriptTypes(src); } catch (e) { return; }
+  }
   for (const name of d.names) {
     try {
       const parts = name.split(".");
-      let fn, self = undefined;
-      if (parts.length === 1) {
-        fn = new Function(d.src + `\n;return ${parts[0]};`)();
-      } else {   // a method: call it on a bare instance (no constructor), or as a static
-        const C = new Function(d.src + `\n;return ${parts[0]};`)();
-        self = Object.create(C.prototype);
-        fn = C.prototype[parts[1]] || C[parts[1]];
-        if (fn === C[parts[1]]) self = C;
+      if (parts.length > 2 || !parts.every(p => IDENT.test(p))) continue;
+      const ctx = vm.createContext(Object.create(null), {codeGeneration: {strings: false, wasm: false}});
+      vm.runInContext(PRELUDE, ctx, {timeout: 1000});
+      ctx.__trapr_in = JSON.stringify({name, probes: d.probes, mods: d.mods, one: d.one});
+      const code = BODY.split("%NAME%").join(parts[0]).split("%SRC%").join(src);
+      // 2 s budget per function, all forms and probes included, like the Python runner; a hang is cut off
+      const res = vm.runInContext(code, ctx, {timeout: 2000, breakOnSigint: false});
+      if (typeof res !== "string") continue;
+      const forms = JSON.parse(res);
+      for (const f of Object.keys(forms)) {
+        if (!Array.isArray(forms[f]) || !forms[f].every(n => typeof n === "number" && Number.isFinite(n))) delete forms[f];
       }
-      const res = d.probes.map(k => { const v = fn.call(self, k, d.mod);
-        if (typeof v !== "number" && typeof v !== "bigint") throw 0; return Number(v); });
-      process.stdout.write(JSON.stringify({[name]: res}) + "\n");
+      if (Object.keys(forms).length) process.stdout.write(JSON.stringify({[name]: forms}) + "\n");
     } catch (e) {}
   }
 });
 '''
 
 
+# Bucket counts tried when a candidate takes two arguments. MOD is the one the vault's expected outputs use;
+# the others are what real code passes (percentages, shard counts, 32-bit masks).
+HARNESS_MODS = [MOD, 100, 1000, 10, 16, 256, 1 << 16, 1 << 31, 1 << 32]
+EXTRA_PROBES = 6            # derived probes added to each canary's 6, so small bucket counts are still conclusive
+DEFINITIVE_BITS = 40        # a full match must be at least this unlikely by chance (2^-40) to be definitive
+MOD_DEFINITIVE = 4          # of the 6 vault probes at MOD; 4 matches alone is about 1 in 2^124 by chance
+
+
+def canary_probes(c: dict) -> list[str]:
+    """The canary's 6 secret probes plus 6 derived from them. The derived ones need no key (the vault's
+    canary parameters give their expected values) and are as unpredictable as the probes they come from."""
+    return list(c["probes"]) + [hashlib.sha256(f"trapr-extra:{k}".encode()).hexdigest()[:16]
+                                for k in c["probes"][:EXTRA_PROBES]]
+
+
+def canary_raw(key: str, c: dict) -> int:
+    """The canary's value before the final reduction (every kind is below 2^32)."""
+    return canary_ref(key, 1 << 64, c)
+
+
+def _smallest_modulus(raw: list[int], got: list[int]) -> int | None:
+    """The smallest n >= 2 with raw[i] % n == got[i] for every probe, or None. n must divide every
+    raw[i] - got[i] and exceed every got[i]; such an n exists exactly when the gcd of the differences does."""
+    if any(g < 0 or g > r for g, r in zip(got, raw)):
+        return None
+    g = 0
+    for r, v in zip(raw, got):
+        g = math.gcd(g, r - v)
+    lo = max(got) + 1
+    if g == 0 or g < lo:
+        return None
+    best, i = g, 1
+    while i * i <= g:
+        if g % i == 0:
+            for dv in (i, g // i):
+                if lo <= dv < best and dv >= 2:
+                    best = dv
+        i += 1
+    return best
+
+
+def match_forms(forms: dict, c: dict) -> dict | None:
+    """Compare one function's outputs, under every call form tried, with one canary.
+
+    f(key, MOD) is compared on the 6 vault probes; 4 or more matches is definitive. Any other bucket count, and
+    f(key) with a bucket count built in (or none: the raw hash), must match all 12 probes, and the chance of that
+    must be below 2^-40, so small bucket counts like 10 still count but 2 or 3 never do."""
+    probes = canary_probes(c)
+    n6 = len(c["probes"])
+    best = None
+    for form, got in forms.items():
+        if not isinstance(got, list) or len(got) != len(probes):
+            continue
+        if form == f"m:{MOD}":
+            hits = sum(a == b for a, b in zip(got[:n6], c["expected"]))
+            if hits:
+                cand = {"matched": hits, "total": n6, "form": "two", "modulus": MOD,
+                        "definitive": hits >= MOD_DEFINITIVE}
+            else:
+                continue
+        elif form.startswith("m:"):
+            m = int(form[2:])
+            want = [canary_ref(k, m, c) for k in probes]
+            if got != want or len(set(got)) < 3:
+                continue
+            cand = {"matched": len(probes), "total": len(probes), "form": "two", "modulus": m,
+                    "definitive": len(probes) * math.log2(m) >= DEFINITIVE_BITS}
+        else:
+            raw = [canary_raw(k, c) for k in probes]
+            if got == raw:
+                n = None
+            else:
+                n = _smallest_modulus(raw, got)
+                if n is None:
+                    continue
+            if len(set(got)) < 3:
+                continue
+            bits = len(probes) * math.log2(n) if n else 32 * len(probes)
+            if bits < DEFINITIVE_BITS:
+                continue
+            cand = {"matched": len(probes), "total": len(probes), "form": "one", "modulus": n, "definitive": True}
+        key = (cand["definitive"], cand["matched"] / cand["total"])
+        if best is None or key > (best["definitive"], best["matched"] / best["total"]):
+            best = cand
+    return best
+
+
 def canary_behavior(src: str, names: list[str], lang: str, canaries: dict) -> list[dict]:
-    """Run every candidate function once on the union of all canaries' probes (one sandboxed process)."""
+    """Run every candidate function on the union of all canaries' probes (one sandboxed process), as
+    f(key, n) at several bucket counts and as f(key), and match each against every canary."""
     if not names:
         return []
     order = [(cname, c) for cname, c in canaries.items()]
-    probes = [k for _, c in order for k in c["probes"]]
+    probes = [k for _, c in order for k in canary_probes(c)]
     out = []
-    for fname, got in run_harness(src, names, lang, probes).items():
+    for fname, forms in run_harness(src, names, lang, probes, mods=HARNESS_MODS, one=True).items():
         i = 0
         for cname, c in order:
-            part = got[i:i + len(c["probes"])]
-            i += len(c["probes"])
-            hits = sum(a == b for a, b in zip(part, c["expected"]))
-            if hits:
-                out.append({"function": fname, "canary": cname, "matched": hits, "total": len(c["expected"])})
+            n = len(canary_probes(c))
+            part = {f: v[i:i + n] for f, v in forms.items() if isinstance(v, list)}
+            i += n
+            m = match_forms(part, c)
+            if m:
+                out.append({"function": fname, "canary": cname, **m})
     return out
 
 
-def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeout: float = 20) -> dict:
+_NODE_FLAG: list[str] | None = None
+
+
+def node_sandbox_flags(script: Path) -> list[str]:
+    global _NODE_FLAG
+    if _NODE_FLAG is None:
+        _NODE_FLAG = []
+        for flag in ("--permission", "--experimental-permission"):
+            try:
+                if subprocess.run(["node", flag, "-e", "0"], capture_output=True, timeout=10).returncode == 0:
+                    _NODE_FLAG = [flag]
+                    break
+            except Exception:
+                break
+    return [*_NODE_FLAG, f"--allow-fs-read={script}"] if _NODE_FLAG else []
+
+
+_NODE_WARNED = False
+
+
+def _warn_no_node_sandbox() -> None:
+    global _NODE_WARNED
+    if not _NODE_WARNED:
+        _NODE_WARNED = True
+        print("⚠️  This Node.js can't sandbox code (TrapR needs Node 20 or newer), so suspect JavaScript and "
+              "TypeScript isn't run: canary behavior checks for those files are skipped. Markers, canary constants "
+              "and fingerprints still count.", file=sys.stderr, flush=True)
+
+
+def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeout: float = 30,
+                mods: list[int] | None = None, one: bool = False) -> dict:
+    """Run the named functions in a sandboxed process. With `mods` left out, returns {name: [f(k, MOD)]}
+    (the original call form); with `mods`, returns {name: {"m:<n>": [...], "one": [...]}}."""
     if not names:
         return {}
-    payload = json.dumps({"src": src, "names": names, "probes": probes, "mod": MOD})
+    legacy = mods is None
+    payload = json.dumps({"src": src, "names": names, "probes": probes, "mods": [MOD] if legacy else mods,
+                          "one": one, "lang": lang})
     with tempfile.TemporaryDirectory(prefix="trapr-run-") as tmp:
         if lang == "py":
             cmd = [sys.executable, "-I", "-c", _PY_RUNNER]
-        elif lang == "js" and shutil.which("node"):
+        elif lang in ("js", "ts") and shutil.which("node"):
             (Path(tmp) / "run.cjs").write_text(_JS_RUNNER)
-            cmd = ["node", str(Path(tmp) / "run.cjs")]
+            # Node's permission model: the suspect code can read nothing but the runner and can't write files,
+            # start processes or load native addons. Without it (Node older than 20) suspect code isn't run at all.
+            flags = node_sandbox_flags(Path(tmp) / "run.cjs")
+            if not flags:
+                _warn_no_node_sandbox()
+                return {}
+            cmd = ["node", *flags, str(Path(tmp) / "run.cjs")]
         else:
             return {}
         try:
@@ -767,6 +1048,8 @@ def run_harness(src: str, names: list[str], lang: str, probes: list[str], timeou
                 out.update(json.loads(line))
             except Exception:
                 pass
+        if legacy:
+            return {k: v[f"m:{MOD}"] for k, v in out.items() if isinstance(v, dict) and f"m:{MOD}" in v}
         return out
 
 
@@ -811,6 +1094,85 @@ def ptag_of(secret: bytes) -> str:
 
 def ftag_of(secret: bytes, rel: str) -> str:
     return hmac.new(secret, b"file:" + rel.encode(), hashlib.sha256).hexdigest()[:8]
+
+
+# ---- the signing key, kept with the vault or apart from it
+# A vault made with `protect --split-key` (or split later with `trapr split-vault`) holds no key: hunting,
+# verifying, the MCP server and the agent playbook need only the evidence index. The key, needed to mark new
+# files, refresh and timestamp, lives in <name>.trapr-key, which can stay offline or in a CI secret.
+KEY_SUFFIX = ".trapr-key"
+
+
+def key_path_for(vault: Path) -> Path:
+    name = vault.name[: -len(".trapr-vault.md")] if vault.name.endswith(".trapr-vault.md") else vault.stem
+    return vault.with_name(name + KEY_SUFFIX)
+
+
+def key_sha256(secret: bytes) -> str:
+    return hashlib.sha256(secret).hexdigest()
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a file only its owner can read. A new file is made with mode 600, so it is never readable by
+    others, even for a moment; an existing one is set to 600 before it is rewritten."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (OSError, AttributeError):  # Windows has no fchmod and no Unix modes
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            f.write(text)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def backup_vault(vault: Path) -> Path:
+    """Copy the vault to <vault>.md.bak, kept as private as the vault itself."""
+    bak = vault.with_suffix(".md.bak")
+    write_private(bak, vault.read_text(encoding="utf-8"))
+    return bak
+
+
+def write_key(path: Path, secret: bytes, name: str):
+    write_private(path, f"# TrapR signing key for {name}. Keep it private and offline; the vault doesn't need it to hunt.\n"
+                        f"# Anyone who has it can make markers that prove a file is yours.\n"
+                        f"{base64.b64encode(secret).decode()}\n")
+
+
+def resolve_key(data: dict, vault: Path, key: str | None = None, required: bool = True) -> bytes | None:
+    """The vault's signing key: from the vault itself, --key, TRAPR_KEY (the key) or TRAPR_KEY_FILE, or the
+    <name>.trapr-key file beside the vault. Checked against the vault, so a wrong key can't mark files."""
+    if data.get("secret"):
+        return base64.b64decode(data["secret"])
+    cands = []
+    if key:
+        if not Path(key).is_file():
+            sys.exit("--key takes the path to a key file, not the key itself (a key on the command line ends up in "
+                     "your shell history and in the process list). To pass the key itself, set TRAPR_KEY.")
+        cands.append(("--key", Path(key).read_text()))
+    if os.environ.get("TRAPR_KEY"):
+        cands.append(("TRAPR_KEY", os.environ["TRAPR_KEY"]))
+    if os.environ.get("TRAPR_KEY_FILE") and Path(os.environ["TRAPR_KEY_FILE"]).exists():
+        cands.append(("TRAPR_KEY_FILE", Path(os.environ["TRAPR_KEY_FILE"]).read_text()))
+    kp = key_path_for(vault)
+    if kp.exists():
+        cands.append((kp.name, kp.read_text()))
+    for where, text in cands:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        try:
+            secret = base64.b64decode(lines[0], validate=True) if lines else b""
+        except Exception:
+            secret = b""
+        if secret and ptag_of(secret) == data["ptag"] and key_sha256(secret) == data.get("key_sha256", key_sha256(secret)):
+            return secret
+    if required and cands:
+        sys.exit(f"No key given ({', '.join(w for w, _ in cands)}) belongs to this vault.")
+    if required:
+        sys.exit(f"This vault keeps its signing key apart. Put {kp.name} beside it, or pass --key, or set TRAPR_KEY.")
+    return None
 
 
 def pack(nums) -> str:
@@ -920,20 +1282,24 @@ that imports it. Treat them as leads, not evidence.
 - **Canary constants:** does it contain a seed or multiplier from **Canary reference** (hex or decimal)?
 - **Canary behavior:** if it contains a hash/bucket function that might be the canary, copy *only that
   function* into a scratch file. Call it as `f(probe, 2147483647)` for each probe and compare with the expected
-  outputs. 6/6 matches is definitive (≈1 in 2^186 by chance).
+  outputs. 4 or more of 6 matches is definitive (6/6 is ≈1 in 2^186 by chance). A copy may also take only the key
+  (`f(probe)`) with its own bucket count built in, or return the raw hash: `trapr.py verify` tries those forms too,
+  on 12 probes, and calls a full match definitive when it is at least 1 in 2^40 by chance.
 - **Structure:** fetch the original file listed in the marker table from {repo_url} and compare. Look for
   the same functions in the same order and the same control flow, only renamed or restyled.
 
 ### Step 2b: Check AI models (optional, only if the owner asks)
-`python3 trapr.py probe-models --vault <this file>` asks local Ollama models (or `--provider openai|anthropic
---model <name>`) to finish each canary from its signature alone, then runs the answer on the secret probes. A full
-match means the model saw this code, in training or by fetching it. Never paste canary probes or outputs into a prompt.
+`python3 trapr.py probe-models --vault <this file>` (ModelScope) asks local models (Ollama, vLLM, LM Studio, or a
+cloud API with `--allow-cloud`) to reproduce each canary from its signature, description, call site or a masked
+skeleton, runs the answer on the secret probes, and grades it Level 0 to 3 against a decoy-canary control. Level 2
+or 3 means the model can reproduce this code; where it learned it (training or a live fetch) stays open. Every
+probe is kept in a hash-chained log. Never paste canary probes or outputs into a prompt.
 
 ### Step 3: Grade the evidence
 | Grade | Criteria |
 |---|---|
-| **Definitive** | A known marker, OR canary behavior 6/6 |
-| **Strong** | Project tag with an unknown file suffix, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR moderate evidence from two different layers |
+| **Definitive** | A known marker with some of its file's code (or a file too small to compare), OR canary behavior (4+/6 at the reference bucket count, or 12/12 in another call form) |
+| **Strong** | Project tag with an unknown file suffix, OR a known marker without its file's code, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR moderate evidence from two different layers |
 | **Moderate** | Structural similarity 35–60%, OR at least one function copied, OR one canary constant of 9+ digits in source code (a lone shorter constant, or any constant in a data file, is coincidence) |
 | **Lead only** | Matched a string/identifier query but no verification layer fired |
 
@@ -967,10 +1333,14 @@ def write_vault(path: Path, data: dict) -> None:
     created = data["created"][:10]
     repo = data.get("repo") or data["name"]
     repo_url = f"https://github.com/{data['repo']}" if data.get("repo") else "(original repository)"
-    L = [f"# 🔒 TrapR vault: {data['name']}", "",
-         "> **PRIVATE: do not commit this file to any public repository.** It holds the secret key that",
-         "> proves your markers and canaries are yours. Store it in a password manager, a private repo,",
-         "> or encrypted storage. Anyone who has it can identify (and strip) every trap in your code.", "",
+    warn = (["> **PRIVATE: do not commit this file to any public repository.** It holds the secret key that",
+             "> proves your markers and canaries are yours. Store it in a password manager, a private repo,",
+             "> or encrypted storage. Anyone who has it can identify (and strip) every trap in your code."]
+            if data.get("secret") else
+            ["> **PRIVATE: do not commit this file to any public repository.** It holds the evidence index (canary",
+             "> probes, marker table, fingerprints) but not the signing key, which is kept in "
+             f"`{key_path_for(path).name}`. Anyone who has this file can identify (and strip) every trap in your code."])
+    L = [f"# 🔒 TrapR vault: {data['name']}", "", *warn, "",
          "| | |", "|---|---|",
          f"| Repository | {repo} |", f"| Owners (excluded from results) | {', '.join(data['owners']) or '—'} |",
          f"| License | {data.get('license') or 'not set'} |", f"| Vault created | {data['created']} |",
@@ -1022,12 +1392,11 @@ def write_vault(path: Path, data: dict) -> None:
     L += ["", "## 📦 Machine data", "",
           "Fingerprints, markers, canary specs and the secret key, compressed. Read by `trapr.py`; do not edit.", "",
           f"```{DATA_FENCE}", encode_data(serializable(data)), "```", ""]
-    path.write_text("\n".join(L), encoding="utf-8")
+    write_private(path, "\n".join(L))
 
 
 def serializable(data: dict) -> dict:
-    out = dict(data)
-    out.pop("_ucommon", None)
+    out = {k: v for k, v in data.items() if not k.startswith("_")}   # caches and run-time policy stay out
     out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])]}
                     for k, v in data["files"].items()}
     return out
@@ -1254,19 +1623,26 @@ def cmd_protect(args):
     if not args.no_timestamp:
         stamp_rec = stamp(data, vault.parent, name)
         data["timestamps"] = [stamp_rec]
+    if args.split_key:
+        data["key_sha256"] = key_sha256(secret)
+        data.pop("secret")
+        write_key(key_path_for(vault), secret, name)
     write_vault(vault, data)
     inside = root in vault.parents
     if inside:
         gi = root / ".gitignore"
         lines = read(gi).splitlines() if gi.exists() else []
-        if vault.name not in lines:
-            gi.write_text("\n".join(lines + [vault.name]) + "\n")
+        add = [x for x in (vault.name, key_path_for(vault).name if args.split_key else None) if x and x not in lines]
+        if add:
+            gi.write_text("\n".join(lines + add) + "\n")
 
     nfp = sum(len(f["tok"]) + len(f["ast"]) for f in data["files"].values())
     rm_step = (f"  2. Remove this tool from the repo before committing:   rm {me.relative_to(root)}\n"
                "     (keep a copy next to your vault; you'll use it for hunt/verify/refresh)\n") if root in me.parents \
         else "  2. (The tool ran from outside the repo, so there's nothing to remove.)\n"
     canary_line = ", ".join("%s() in %s" % (n, c["path"]) for n, c in canaries.items()) or "—"
+    key_line = (f"\n🔑 Key:   {key_path_for(vault)}  (kept apart: hunting needs only the vault; marking and refresh "
+                "need this too)") if args.split_key else ""
     print(f"""
 ✅ Protected {name}
    • {marked} file(s) marked             ({args.marker_label}: {ptag}-…)
@@ -1274,7 +1650,7 @@ def cmd_protect(args):
    • {len(data['files'])} file(s) fingerprinted       {nfp} fingerprints ({data['ast_engine']} AST)
    • {len(data['queries'])} search queries prepared
 
-🔒 Vault: {vault}
+🔒 Vault: {vault}{key_line}
    {'⚠️  It is inside the repo, so it was added to .gitignore. Moving it out is safer.' if inside else 'Written OUTSIDE the repo, as it should be.'}""")
     if stamp_rec:
         print_stamp(stamp_rec)
@@ -1301,7 +1677,7 @@ def cmd_refresh(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
     root = Path(args.repo_dir).resolve()
-    secret = base64.b64decode(data["secret"])
+    secret = resolve_key(data, vault, getattr(args, "key", None))
     data["include_dirs"] = sorted({*data.get("include_dirs", []), *(args.include_dir or [])})
     files = repo_files(root, {Path(__file__).resolve(), vault}, tuple(data["include_dirs"]))
     added = 0
@@ -1315,7 +1691,7 @@ def cmd_refresh(args):
     data["own_packages"] = own_package_names(root)
     data["queries"] = build_queries(data)
     data["refreshed"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    shutil.copy(vault, vault.with_suffix(".md.bak"))
+    backup_vault(vault)
     write_vault(vault, data)
     print(f"Refreshed {vault.name}: {len(data['files'])} files fingerprinted, {added} newly marked. "
           f"Backup at {vault.with_suffix('.md.bak').name}.")
@@ -1328,7 +1704,7 @@ def cmd_mark(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
     root = Path(args.repo_dir).resolve()
-    secret = base64.b64decode(data["secret"])
+    secret = resolve_key(data, vault, getattr(args, "key", None))
     inc = sorted({*data.get("include_dirs", []), *(args.include_dir or [])})
     inc_changed = inc != sorted(data.get("include_dirs", []))
     data["include_dirs"] = inc
@@ -1360,10 +1736,31 @@ def cmd_mark(args):
         if spdx and spdx.get("owner"):
             data.setdefault("spdx_owner", spdx["owner"])
         data["refreshed"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-        shutil.copy(vault, vault.with_suffix(".md.bak"))
+        backup_vault(vault)
         write_vault(vault, data)
     print(f"Marked {marked} file(s) in {root.name}; vault {vault.name}: {len(new)} new file(s), "
           f"{updated} updated.")
+
+
+def cmd_split_vault(args):
+    """Move the signing key out of an existing vault into <name>.trapr-key. Nothing else changes."""
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    if not data.get("secret"):
+        sys.exit(f"{vault.name} already keeps its key apart.")
+    secret = base64.b64decode(data["secret"])
+    kp = Path(args.key_out).resolve() if args.key_out else key_path_for(vault)
+    if kp.exists() and not args.force:
+        sys.exit(f"{kp} exists. Pass --force to overwrite it.")
+    backup_vault(vault)
+    write_key(kp, secret, data["name"])
+    data["key_sha256"] = key_sha256(secret)
+    data.pop("secret")
+    write_vault(vault, data)
+    print(f"Split {vault.name}: the key is now in {kp.name} (mode 600); the vault holds only the evidence index.\n"
+          f"Backup of the combined vault: {vault.with_suffix('.md.bak').name}. Delete it once the key is stored safely.\n"
+          "Hunting and verifying need only the vault; mark, refresh and timestamp also need the key "
+          "(beside the vault, --key, or TRAPR_KEY).")
 
 
 GATE_CHECK = r"""
@@ -1391,22 +1788,72 @@ for f in missing:
 """
 
 
+def gate_config(data: dict | None, ptag: str | None = None, include: list[str] | None = None) -> dict:
+    return {"ptag": ptag or data["ptag"],
+            "include": sorted({*((data or {}).get("include_dirs", [])), *(include or [])}),
+            "ext": sorted(COMMENT), "skip": sorted(SKIP_DIRS)}
+
+
+def gate_missing(cfg: dict, root: Path) -> tuple[list[str], list[str]]:
+    """The same check as GATE_CHECK, for `trapr gate-check` and the gate action: tracked source files, and
+    those without a build reference."""
+    inc = [i.strip("/") for i in cfg["include"]]
+    skip = set(cfg["skip"])
+
+    def wanted(path: str) -> bool:
+        parts = path.split("/")
+        if os.path.splitext(path)[1].lower() not in cfg["ext"]:
+            return False
+        for i in inc:
+            if path.startswith(i + "/"):
+                return not any(x in skip for x in path[len(i) + 1:].split("/")[:-1])
+        return not any(x in skip or (x.startswith(".") and x != ".github") for x in parts[:-1])
+
+    out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True, check=True).stdout
+    files = [f for f in out.split("\0") if f and wanted(f)]
+    mark = re.compile(r"\b" + re.escape(cfg["ptag"]) + r"-[0-9a-f]{8}\b")
+    missing = [f for f in files if (root / f).is_file() and not mark.search(read(root / f))]
+    return files, missing
+
+
+def cmd_gate_check(args):
+    data = load_vault(Path(args.vault).resolve()) if args.vault else None
+    if not (data or args.ptag):
+        sys.exit("Pass --vault or --ptag.")
+    if args.ptag and not re.fullmatch(r"[0-9a-f]{8}", args.ptag):
+        sys.exit("--ptag is the 8-character project tag in every marker.")
+    inc = [x.strip() for i in (args.include_dir or []) for x in i.split(",") if x.strip()]
+    files, missing = gate_missing(gate_config(data, args.ptag, inc), Path(args.repo_dir))
+    with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a") as out:
+        out.write(f"missing={len(missing)}\n")
+    print(f"{len(files) - len(missing)}/{len(files)} source files carry a TrapR build reference.")
+    for f in missing:
+        print(f"::warning file={f}::no TrapR build reference yet")
+    if args.strict and missing:
+        sys.exit(1)
+
+
+GATE_ACTION_REF = "jaykrishna316/TrapR/gate@v{version}"
+
+
 def cmd_gate_workflow(args):
     """Print a GitHub workflow for the PROTECTED repo: a pull-request check that every source file
     carries a marker. It holds no secret (the project tag is already in every file); missing markers
-    trigger the private sync, which marks the PR branch, and the check passes on the bot's push."""
+    trigger the private sync, which marks the PR branch, and the check passes on the bot's push.
+
+    By default the workflow calls TrapR's pinned gate action, so upgrading is a one-line change of its
+    version. --inline prints the older self-contained workflow instead."""
     data = load_vault(Path(args.vault).resolve())
-    cfg = {"ptag": data["ptag"], "include": sorted({*data.get("include_dirs", []), *(args.include_dir or [])}),
-           "ext": sorted(COMMENT),
-           "skip": sorted(SKIP_DIRS)}
+    cfg = gate_config(data, include=args.include_dir)
     branches = args.branch or ["main"]
-    check = "\n".join("          " + l if l else "" for l in GATE_CHECK.strip("\n").splitlines())
-    print(f"""# TrapR gate: every source file must carry a TrapR build reference before it reaches
+    head = f"""# TrapR gate: every source file must carry a TrapR build reference before it reaches
 # {", ".join(branches)}. Generated by `trapr gate-workflow`; make "trapr-gate" a required status check.
 #
 # Optional secret TRAPR_DISPATCH_TOKEN: a fine-grained token on {args.vaults_repo} with only
 # "Actions: Read and write". With it, a pull request with unmarked files asks the private sync to mark
 # them right away; without it, the scheduled sync does it. It cannot read the vaults repo's files.
+# Pull requests from forks pass with a warning: the sync can't push to a fork, so it marks those files
+# on the guarded branch after the merge.
 name: trapr-gate
 on:
   pull_request:
@@ -1423,7 +1870,20 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Check build references
+"""
+    if not args.inline:
+        ref = args.action_ref or GATE_ACTION_REF.format(version=VERSION)
+        print(head + f"""      - uses: {ref}
+        with:
+          ptag: "{cfg['ptag']}"
+          include: "{",".join(cfg['include'])}"
+          vaults-repo: "{args.vaults_repo}"
+          dispatch-token: ${{{{ secrets.TRAPR_DISPATCH_TOKEN }}}}
+""")
+        return
+    check = "\n".join("          " + l if l else "" for l in GATE_CHECK.strip("\n").splitlines())
+    fork = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository"
+    print(head + f"""      - name: Check build references
         id: check
         env:
           TRAPR_GATE: '{json.dumps(cfg, separators=(",", ":"))}'
@@ -1451,8 +1911,12 @@ jobs:
           ref=$(gh api repos/{args.vaults_repo} --jq .default_branch) || {{ echo "::warning::TRAPR_DISPATCH_TOKEN can't see {args.vaults_repo}. Give it access to that repo with Actions: Read and write."; exit 1; }}
           gh api -X POST repos/{args.vaults_repo}/actions/workflows/trapr-sync.yml/dispatches -f ref="$ref" -f "inputs[repo]=${{{{ github.repository }}}}"
           echo "Asked {args.vaults_repo} to sync this repo."
+      - name: Pull request from a fork
+        if: ${{{{ steps.check.outputs.missing != '0' && {fork} }}}}
+        run: |
+          echo "::warning::${{{{ steps.check.outputs.missing }}}} file(s) in this fork's pull request have no TrapR build reference. The sync can't push to a fork, so it marks them on the guarded branch after the merge. Passing."
       - name: Fail until every file is marked
-        if: ${{{{ always() && steps.check.outputs.missing != '0' }}}}
+        if: ${{{{ always() && steps.check.outputs.missing != '0' && !({fork}) }}}}
         run: |
           echo "::error::${{{{ steps.check.outputs.missing }}}} file(s) have no TrapR build reference yet. TrapR's sync adds them with a comment-only commit; this check re-runs on that push."
           exit 1
@@ -1463,15 +1927,35 @@ jobs:
 GRADES = ["definitive", "strong", "moderate"]
 MIN_FP = 15       # originals with fewer fingerprints than this are skipped structurally
 MIN_SHARED = 10   # a structural match needs at least this many shared fingerprints
+SMALL_FP = 40     # originals with fewer fingerprints than this need the token and AST layers to agree
+FILE_COMMON = 4   # a token/AST fingerprint found in this many of your own files is boilerplate, not evidence
 
 
-def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict | None:
+def file_common(data: dict) -> dict[str, set[int]]:
+    """Fingerprints shared by many of the owner's own files (license headers, import blocks, `if __name__`),
+    plus the vault's background stoplist. Neither says which file was copied, so neither counts. Cached per vault."""
+    if "_fcommon" not in data:
+        out = {}
+        for layer in ("tok", "ast"):
+            c = Counter(fp for f in data["files"].values() for fp in f[layer])
+            out[layer] = {fp for fp, n in c.items() if n >= FILE_COMMON} | set(data.get("_stop", {}).get(layer, ()))
+        data["_fcommon"] = out
+    return data["_fcommon"]
+
+
+def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -> dict | None:
+    thr = thresholds(data)
+    min_shared = thr["min_shared"]
+    if min_score is None:
+        min_score = thr["moderate"]
     known = {f["ftag"]: rel for rel, f in data["files"].items()}
     markers_known, markers_unknown = [], []
     for m in re.finditer(rf"\b{data['ptag']}-([0-9a-f]{{8}})\b", text):
         (markers_known if m.group(1) in known else markers_unknown).append(known.get(m.group(1), m.group(0)))
     fps = fingerprints(text, ext)
     common = unit_common(data)
+    fcommon = file_common(data)
+    shared_by: dict[str, int] = {}
     ufps = winnow(unit_tokens(text, ext), UNIT_K, 6) if any(f.get("units") for f in data["files"].values()) else set()
     struct = []
     for rel, f in data["files"].items():
@@ -1485,15 +1969,20 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
             if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN:
                 row["units"] += 1
                 row["unit_mass"] += hit
+        small = False
         for layer in ("tok", "ast"):
-            orig = f[layer]
+            orig = f[layer] - fcommon[layer]
             if len(orig) < MIN_FP:          # too small to fingerprint meaningfully
                 continue
+            small = small or len(orig) < SMALL_FP
             shared = len(orig & fps[layer])
-            if shared >= MIN_SHARED:        # evidence floor: a few boilerplate lines aren't a copy
+            shared_by[rel] = max(shared_by.get(rel, 0), shared)
+            if shared >= min_shared:        # evidence floor: a few boilerplate lines aren't a copy
                 row[layer] = round(shared / len(orig), 3)
                 row["shared"] = max(row["shared"], shared)
-        row["score"] = max(row["tok"], row["ast"])
+        # A small original (a constants table, a short helper module) shares its few fingerprints with much
+        # unrelated code in one layer or the other; only a copy matches both. The layers must agree.
+        row["score"] = min(row["tok"], row["ast"]) if small else max(row["tok"], row["ast"])
         if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE:
             struct.append(row)
     struct.sort(key=lambda r: (-r["score"], -r["unit_mass"]))
@@ -1502,9 +1991,9 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
     consts = ({n: h for n, c in data["canaries"].items() if (h := constant_hits(text, c))}
               if ext in COMMENT else {})
     behavior = []
-    lang = "py" if ext == ".py" else "js" if ext in JS_EXT else None
+    lang = "py" if ext == ".py" else "js" if ext in JS_EXT else "ts" if ext in TS_EXT else None
     # every canary kind uses arithmetic; files without any of these can't contain one
-    if data["canaries"] and lang and any(t in text for t in ("^", "%", "&", "imul", "xor", "mod")):
+    if data["canaries"] and lang and any(t in text for t in ("^", "%", "&", "imul", "xor", "mod", ">>", "<<", "*")):
         behavior = canary_behavior(*harness(text, ext), lang, data["canaries"])
     if not (markers_known or markers_unknown or struct or behavior):
         # Only canary constants matched. A copy keeps a canary's math, so all its constants travel together;
@@ -1513,28 +2002,38 @@ def scan_file(text: str, ext: str, data: dict, min_score: float = 0.35) -> dict 
                   if len(h) >= 2 or canary_consts(data["canaries"][n])[h[0]] >= 10**8}
         if not consts:
             return None
-    full = any(b["matched"] == b["total"] for b in behavior)
+    full = any(b.get("definitive") for b in behavior)
+    # A marker proves a line of your file is here; content proves the code is. A marker with none of its file's
+    # code (quoted in an issue, pasted into a notice, a header left on a rewritten file) is strong, not definitive.
+    unit_hit = {r["original"] for r in struct if r["units"]}
+    corroborated = [m for m in markers_known
+                    if m not in shared_by and not data["files"].get(m, {}).get("units")   # too small to compare
+                    or shared_by.get(m, 0) >= min_shared or m in unit_hit or full]
+    uncorroborated = [m for m in markers_known if m not in corroborated]
     top = struct[0]["score"] if struct else 0
-    units_strong = any(r["unit_mass"] >= UNIT_STRONG and r["units"] >= 2 for r in struct)
+    units_strong = any(r["unit_mass"] >= thr["unit_strong"] and r["units"] >= 2 for r in struct)
     # Moderate evidence from two different layers (whole-file shape, copied functions, a canary constant) counts as
     # strong. Each layer alone flagged none of 4,700+ unrelated real files (tests/benchmark.py and the calibration
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
-    layers = sum([top >= 0.35, any(r["unit_mass"] >= UNIT_MODERATE for r in struct), bool(consts)])
-    if markers_known or full:
+    layers = sum([top >= thr["moderate"], any(r["unit_mass"] >= UNIT_MODERATE for r in struct), bool(consts)])
+    if corroborated or full:
         grade = "definitive"
-    elif (markers_unknown or any(len(h) == 2 for h in consts.values()) or top >= 0.6 or units_strong
+    elif (markers_unknown or uncorroborated or any(len(h) == 2 for h in consts.values()) or top >= thr["strong"] or units_strong
           or layers >= 2):
         grade = "strong"
     else:
         grade = "moderate"
-    return {"grade": grade, "markers": markers_known, "unknown_markers": markers_unknown,
+    return {"grade": grade, "markers": corroborated, "uncorroborated_markers": uncorroborated,
+            "unknown_markers": markers_unknown,
             "structural": struct[:3], "canary_constants": consts, "canary_behavior": behavior}
 
 
-def scan_tree(target: Path, data: dict, min_score: float) -> list[dict]:
+def scan_tree(target: Path, data: dict, min_score: float | None = None) -> list[dict]:
     files = [target] if target.is_file() else list(source_files(target))
     out = []
     for p in files:
+        if not target.is_file() and policy_skips(data, p.relative_to(target).as_posix()):
+            continue
         r = scan_file(read(p), p.suffix.lower(), data, min_score)
         if r:
             r["suspect"] = str(p)
@@ -1542,10 +2041,23 @@ def scan_tree(target: Path, data: dict, min_score: float) -> list[dict]:
     return sorted(out, key=lambda r: GRADES.index(r["grade"]))
 
 
+def _form_note(b: dict) -> str:
+    """How the copy was called, when it isn't f(key, MOD)."""
+    if b.get("form") == "one":
+        return " called with one argument" + (f", bucket count {b['modulus']} built in" if b.get("modulus") else ", raw hash")
+    if b.get("modulus") not in (None, MOD):
+        return f" with bucket count {b['modulus']}"
+    return ""
+
+
 def describe(r: dict) -> list[str]:
     ev = [f"marker of `{m}`" for m in r["markers"]]
+    ev += [f"marker of `{m}`, but none of its code" for m in r.get("uncorroborated_markers", [])]
+    if r.get("repo_reason"):
+        ev.append(f"raised to strong: its repo has {r['repo_reason']}")
     ev += [f"project tag with unknown suffix `{m}`" for m in r["unknown_markers"]]
-    ev += [f"canary `{b['canary']}` behavior {b['matched']}/{b['total']} via `{b['function']}()`" for b in r["canary_behavior"]]
+    ev += [f"canary `{b['canary']}` behavior {b['matched']}/{b['total']} via `{b['function']}()`{_form_note(b)}"
+           for b in r["canary_behavior"]]
     ev += [f"canary `{n}` constants: {', '.join(h)}" for n, h in r["canary_constants"].items()]
     for s in r["structural"]:
         if s["score"] >= 0.35:
@@ -1568,11 +2080,19 @@ def print_findings(findings: list[dict]):
             print(f"     · {e}")
 
 
+def print_repos(verdicts: list[dict]):
+    for v in verdicts:
+        if v["files"] > 1 or v["why"] != "single-file evidence only":
+            print(f"\n{ICON[v['grade']]} REPO {v['grade'].upper():10} {v['repo']}: {v['files']} file(s), {v['why']}")
+
+
 def write_report(data: dict, findings: list[dict], source: str, out: Path, extra: list[str] = ()):
     counts = Counter(r["grade"] for r in findings)
     L = [f"# Copy hunt: {data.get('repo') or data['name']}, {dt.date.today()}", "",
          f"- Source: {source}",
          f"- Findings: {counts['definitive']} definitive · {counts['strong']} strong · {counts['moderate']} moderate", ""]
+    if findings:
+        L += confidence_table(findings)
     L += list(extra)
     for r in findings:
         L += [f"## {ICON[r['grade']]} {r['grade'].title()}: {r.get('repo') or ''} {r['suspect']}", ""]
@@ -1580,7 +2100,8 @@ def write_report(data: dict, findings: list[dict], source: str, out: Path, extra
             m = r["repo_meta"]
             L.append(f"- Repo created {m.get('created_at')}, license {m.get('license') or 'none'}, "
                      f"fork: {m.get('fork')}, ⭐ {m.get('stars')}")
-        L += [f"- {e}" for e in describe(r)] + [""]
+        L += [f"- {e}" for e in describe(r)]
+        L += confidence_lines(r, data) + [""]
     L += ["## Next steps", "", "1. Check whether the suspect credits the original (README, NOTICE, headers).",
           "2. Compare first-commit dates with your own history.",
           "3. If attribution is missing, ask politely first (an issue or an email). Escalate only if needed.", ""]
@@ -1792,6 +2313,9 @@ def resolve_target(t: str, tmp: Path) -> Path:
 def cmd_verify(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
+    pol = load_policy(find_policy(vault, getattr(args, "policy", None)))
+    if pol:
+        apply_policy(data, pol)
     t = args.target
     tmp = Path(tempfile.mkdtemp(prefix="trapr-"))
     try:
@@ -1801,9 +2325,15 @@ def cmd_verify(args):
             if str(r["suspect"]).startswith(str(tmp)):
                 rel = Path(r["suspect"]).relative_to(tmp / "repo" if (tmp / "repo").exists() else tmp)
                 r["suspect"] = t if target.is_file() else f"{t.rstrip('/')}/{rel.as_posix()}"
+        verdicts = []
+        if not target.is_file() and findings:
+            for r in findings:
+                r["repo"] = t
+            verdicts = repo_verdicts(findings, thresholds(data)["repo_spread"])
         print_findings(findings)
+        print_repos(verdicts)
         if findings:
-            write_report(data, findings, f"verify {t}", report_path(args, data, vault, "verify"))
+            write_report(data, findings, f"verify {t}", report_path(args, data, vault, "verify"), repo_table(verdicts))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1939,8 +2469,11 @@ def hunt_pypi(data: dict, max_packages: int, min_score: float, log: list) -> lis
         label = f"pypi:{name}=={meta['info'].get('version')}"
         found = scan_package(data, label, f["url"], f["filename"], min_score)
         for r in found:
-            r["repo_meta"] = {"created_at": f.get("upload_time_iso_8601"), "license": meta["info"].get("license"),
-                              "fork": False, "stars": "n/a"}
+            info = meta["info"]
+            r["repo_meta"] = {"created_at": f.get("upload_time_iso_8601"), "license": info.get("license"),
+                              "fork": False, "stars": "n/a",
+                              "source_repo": next((g for u in [info.get("home_page"), *(info.get("project_urls") or {}).values()]
+                                                   if (g := github_repo_of(u))), None)}
         print(f"  {'•' if found else '·'} [pypi      ] {name:40} {len(found)} file(s) flagged")
         findings += found
     return findings
@@ -1971,7 +2504,10 @@ def hunt_npm(data: dict, max_packages: int, min_score: float, log: list) -> list
         label = f"npm:{name}@{meta.get('version')}"
         found = scan_package(data, label, tarball, "pkg.tgz", min_score)
         for r in found:
-            r["repo_meta"] = {"license": meta.get("license"), "fork": False, "stars": "n/a"}
+            repo_url = meta.get("repository")
+            repo_url = repo_url.get("url") if isinstance(repo_url, dict) else repo_url
+            r["repo_meta"] = {"license": meta.get("license"), "fork": False, "stars": "n/a",
+                              "source_repo": github_repo_of(repo_url or meta.get("homepage"))}
         print(f"  {'•' if found else '·'} [npm       ] {name:40} {len(found)} file(s) flagged")
         findings += found
     return findings
@@ -2037,10 +2573,10 @@ def hunt_forks(data: dict, token: str, max_forks: int, min_score: float, log: li
             except Exception:
                 continue
             r = scan_file(text, Path(rel).suffix.lower(), data, min_score)
-            if r and not r["markers"] and rel in marked:
+            if r and not r["markers"] and not r.get("uncorroborated_markers") and rel in marked:
                 stripped.append(rel)
                 r.update(suspect=f"https://github.com/{full}/blob/{branch}/{rel}", repo=full,
-                         repo_meta={"created_at": fk.get("created_at"), "fork": True,
+                         repo_meta={"created_at": fk.get("created_at"), "fork": True, "parent": repo,
                                     "stars": fk.get("stargazers_count"), "license": (fk.get("license") or {}).get("spdx_id")})
                 findings.append(r)
         if stripped:
@@ -2050,6 +2586,85 @@ def hunt_forks(data: dict, token: str, max_forks: int, min_score: float, log: li
         print(f"  {'•' if any('**' in s for s in signals) else '·'} [fork      ] {full:40} {'; '.join(signals).replace('**', '') or 'unchanged'}")
     log.append(f"| Forks | {len(forks)} checked, {len(rows)} with removed license or markers |")
     return findings, rows
+
+
+REPO_SPREAD = 5        # distinct originals matched at moderate+ in one repo that make the repo a strong suspect
+EXPAND_FILES = 80      # source files fetched from one suspect repo when expanding a code-search hit
+EXPAND_MAX_BYTES = 400_000
+
+
+def repo_verdicts(findings: list[dict], spread: int | None = None) -> list[dict]:
+    """Grade each suspect repo as a whole. A copier who spreads your code over many files, or keeps a canary's
+    constants in one file and your structure in others, leaves weak evidence per file and strong evidence per repo.
+    Moderate files in a strong repo are raised to strong, with the reason."""
+    by: dict[str, list[dict]] = {}
+    for r in findings:
+        if r.get("repo"):
+            by.setdefault(r["repo"], []).append(r)
+    out = []
+    for repo, rs in by.items():
+        originals = {s["original"] for r in rs for s in r["structural"]} | {m for r in rs for m in r["markers"]}
+        consts = any(r["canary_constants"] for r in rs)
+        structural = any(r["structural"] for r in rs)
+        grade, why = min((r["grade"] for r in rs), key=GRADES.index), []
+        if grade == "definitive":
+            why.append("a file in it is a definitive match")
+        if len(originals) >= (spread or REPO_SPREAD):
+            why.append(f"{len(originals)} of your files matched across its files")
+        if consts and structural and any(not r["canary_constants"] and r["structural"] for r in rs):
+            why.append("a canary's constants in one file and your structure in another")
+        if grade == "moderate" and len(why):
+            grade = "strong"
+        if grade != "definitive" and why:
+            for r in rs:
+                if r["grade"] == "moderate":
+                    r["grade"] = "strong"
+                    r["repo_reason"] = "; ".join(why)
+        out.append({"repo": repo, "grade": grade, "files": len(rs), "originals": sorted(originals),
+                    "why": "; ".join(why) or "single-file evidence only", "meta": rs[0].get("repo_meta", {})})
+    return sorted(out, key=lambda v: (GRADES.index(v["grade"]), -v["files"]))
+
+
+def repo_table(verdicts: list[dict]) -> list[str]:
+    if not verdicts:
+        return []
+    L = ["## Repositories", "", "| Repository | Grade | Files | Your files matched | Why |", "|---|---|---|---|---|"]
+    for v in verdicts:
+        name = (f"[{v['repo']}](https://github.com/{v['repo']})" if re.fullmatch(r"[\w.-]+/[\w.-]+", v["repo"])
+                else f"`{v['repo']}`")
+        L.append(f"| {name} | {ICON[v['grade']]} {v['grade']} | {v['files']} "
+                 f"| {len(v['originals'])} | {v['why']} |")
+    return L + [""]
+
+
+def expand_repo(full: str, data: dict, token: str, args, seen: set[str], log: list) -> list[dict]:
+    """Scan the rest of a suspect repo: code search returns one file per query, a copier rarely copies one file."""
+    try:
+        meta = fetch_json(f"https://api.github.com/repos/{full}", token)
+        branch = meta.get("default_branch") or "main"
+        tree = fetch_json(f"https://api.github.com/repos/{full}/git/trees/{urllib.parse.quote(branch)}?recursive=1", token)
+    except Exception as e:
+        log.append(f"| Expand `{full}` | error: {e} |")
+        return []
+    exts = set(COMMENT)
+    paths = [t["path"] for t in tree.get("tree", []) if t.get("type") == "blob" and t["path"] not in seen
+             and Path(t["path"]).suffix.lower() in exts and (t.get("size") or 0) <= EXPAND_MAX_BYTES
+             and not any(part in SKIP_DIRS for part in Path(t["path"]).parts)]
+    cap = getattr(args, "expand_files", EXPAND_FILES)
+    out = []
+    for path in paths[:cap]:
+        try:
+            text = fetch(f"https://api.github.com/repos/{full}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(branch)}",
+                         token, "application/vnd.github.raw").decode("utf-8", "ignore")
+        except Exception:
+            continue
+        r = scan_file(text, Path(path).suffix.lower(), data, args.min_score)
+        if r:
+            r.update(suspect=f"https://github.com/{full}/blob/{branch}/{path}", repo=full)
+            out.append(r)
+    more = f", {len(paths) - cap} more not fetched" if len(paths) > cap else ""
+    log.append(f"| Expand `{full}` | {min(len(paths), cap)} file(s) scanned, {len(out)} matched{more} |")
+    return out
 
 
 def plan_queries(queries: list[dict], limit: int, week: int) -> tuple[list[dict], str]:
@@ -2069,6 +2684,13 @@ def plan_queries(queries: list[dict], limit: int, week: int) -> tuple[list[dict]
                             f"{len(fixed)} marker/canary queries + all {len(leads)} lead queries")
 
 
+def _transient(e: Exception) -> bool:
+    """A failure worth one retry: a request timeout, a server error, or a dropped connection."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code == 408 or e.code >= 500
+    return isinstance(e, (TimeoutError, urllib.error.URLError, ConnectionError))
+
+
 def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
     owners = {o.lower() for o in data["owners"]}
     own_repo = (data.get("repo") or "").lower()
@@ -2081,11 +2703,18 @@ def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
         if i:
             time.sleep(args.pause)
         url = "https://api.github.com/search/code?per_page=50&q=" + urllib.parse.quote(q["q"])
-        try:
-            res = json.loads(fetch(url, token, "application/vnd.github+json"))
-        except Exception as e:
-            log.append(f"| Code search `{q['q']}` | error: {e} |")
-            print(f"  ✗ {q['q']}: {e}")
+        res = None
+        for attempt in (1, 2):
+            try:
+                res = json.loads(fetch(url, token, "application/vnd.github+json"))
+                break
+            except Exception as e:
+                if attempt == 1 and _transient(e):           # a timeout or a 5xx: one more try keeps the coverage
+                    time.sleep(args.pause)
+                    continue
+                log.append(f"| Code search `{q['q']}` | error: {e} |")
+                print(f"  ✗ {q['q']}: {e}")
+        if res is None:
             continue
         kept = 0
         for it in res.get("items", []):
@@ -2111,48 +2740,305 @@ def hunt_code(data: dict, token: str, args, log: list) -> tuple[list, list]:
             try:
                 m = fetch_json(f"https://api.github.com/repos/{full}", token)
                 meta_cache[full] = {"created_at": m.get("created_at"), "fork": m.get("fork"),
+                                    "parent": (m.get("parent") or {}).get("full_name"),
                                     "stars": m.get("stargazers_count"),
                                     "license": (m.get("license") or {}).get("spdx_id")}
             except Exception:
                 meta_cache[full] = {}
         r.update(suspect=it["html_url"], repo=full, repo_meta=meta_cache[full])
         findings.append(r)
+    # Expand each repo that a verified file or a marker/canary hit came from, then grade repos as a whole.
+    suspects = list(dict.fromkeys([r["repo"] for r in findings] +
+                                  [full for (full, _), it in hits.items()
+                                   if any(q["q"] == x and q.get("strength") != "lead" for q in queries for x in it["queries"])]))
+    for full in suspects[: getattr(args, "expand_repos", 10)]:
+        seen = {p for (f, p) in hits if f == full}
+        for r in expand_repo(full, data, token, args, seen, log):
+            r["repo_meta"] = meta_cache.get(full, {})
+            findings.append(r)
     return findings, leads
 
 
 HUNT_SOURCES = ("code", "forks", "pypi", "npm")
 
+# ============================================================================ policy
+# An optional trapr.toml (or trapr.json on Python 3.10, which has no tomllib) beside the vault, or --policy PATH.
+# It tunes a hunt for one project: whose repos are fine, which paths to ignore, which sources to search and how
+# much evidence each grade needs. Every key is optional; the defaults are the calibrated ones (tests/benchmark.py).
+POLICY_NAMES = ("trapr.toml", "trapr.json")
+DEFAULT_THRESHOLDS = {"moderate": 0.35, "strong": 0.6, "min_shared": 10, "unit_strong": 40, "repo_spread": 5}
+POLICY_KEYS = {"sources", "plugins", "exclude_owners", "allow_repos", "skip_paths", "thresholds", "stoplist"}
+
+
+def find_policy(vault: Path, explicit: str | None = None) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            sys.exit(f"Policy file not found: {p}")
+        return p.resolve()
+    for name in POLICY_NAMES:
+        p = vault.parent / name
+        if p.is_file():
+            return p.resolve()
+    return None
+
+
+def load_policy(path: Path | None) -> dict:
+    """Read and check a policy file. Unknown keys and out-of-range thresholds stop the run, so a typo
+    doesn't silently loosen a hunt."""
+    if not path:
+        return {}
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".toml":
+        try:
+            import tomllib
+        except ImportError:
+            sys.exit(f"{path.name}: Python {sys.version_info.major}.{sys.version_info.minor} can't read TOML; "
+                     "use Python 3.11+ or write the same keys as trapr.json")
+        raw = tomllib.loads(text)
+    else:
+        raw = json.loads(text)
+    pol = dict(raw.get("hunt", {}), **{k: v for k, v in raw.items() if k != "hunt"})
+    bad = sorted(set(pol) - POLICY_KEYS)
+    if bad:
+        sys.exit(f"{path.name}: unknown key(s) {', '.join(bad)}. Known: {', '.join(sorted(POLICY_KEYS))}")
+    thr = pol.get("thresholds", {})
+    bad = sorted(set(thr) - set(DEFAULT_THRESHOLDS))
+    if bad:
+        sys.exit(f"{path.name}: unknown threshold(s) {', '.join(bad)}. Known: {', '.join(DEFAULT_THRESHOLDS)}")
+    for k, v in thr.items():
+        ok = (0 < v <= 1) if k in ("moderate", "strong") else (isinstance(v, int) and v >= 1)
+        if not ok:
+            sys.exit(f"{path.name}: threshold {k} = {v!r} is out of range")
+    if thr.get("strong", 1) < thr.get("moderate", 0):
+        sys.exit(f"{path.name}: thresholds.strong must be at least thresholds.moderate")
+    for k in ("sources", "plugins", "exclude_owners", "allow_repos", "skip_paths"):
+        if k in pol and not (isinstance(pol[k], list) and all(isinstance(x, str) for x in pol[k])):
+            sys.exit(f"{path.name}: {k} must be a list of strings")
+    pol["_dir"] = str(path.parent)
+    pol["_path"] = str(path)
+    return pol
+
+
+def apply_policy(data: dict, pol: dict) -> dict:
+    """Attach a policy to a loaded vault (in memory only: nothing is written back)."""
+    data["_policy"] = pol
+    data["_thr"] = dict(DEFAULT_THRESHOLDS, **pol.get("thresholds", {}))
+    stop = pol.get("stoplist")
+    if stop:
+        data["_stop"] = build_stoplist(data, [Path(pol["_dir"], d).expanduser() for d in stop.get("dirs", [])],
+                                       stop.get("max_files", 5000))
+        data.pop("_fcommon", None)
+    return data
+
+
+def thresholds(data: dict) -> dict:
+    return data.get("_thr") or DEFAULT_THRESHOLDS
+
+
+def build_stoplist(data: dict, dirs: list[Path], max_files: int = 5000) -> dict[str, list[int]]:
+    """Fingerprints of your files that also turn up in a background corpus (other people's code in the same
+    language and framework). Code that common says nothing about who copied whom, so scans ignore it."""
+    own = {layer: {fp for f in data["files"].values() for fp in f[layer]} for layer in ("tok", "ast")}
+    hits = {"tok": set(), "ast": set()}
+    n = 0
+    for d in dirs:
+        if not d.is_dir():
+            sys.exit(f"Stoplist folder not found: {d}")
+        for p in source_files(d):
+            if n >= max_files:
+                break
+            n += 1
+            fps = fingerprints(read(p), p.suffix.lower())
+            for layer in hits:
+                hits[layer] |= own[layer] & fps[layer]
+    return {layer: sorted(v) for layer, v in hits.items()}
+
+
+def policy_skips(data: dict, path: str) -> bool:
+    import fnmatch
+    pats = data.get("_policy", {}).get("skip_paths", [])
+    return any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(path, "*/" + pat) for pat in pats)
+
+
+def policy_allows_repo(data: dict, repo: str) -> str | None:
+    """Why a repo is fine by the policy (an owner you trust, or a dependent you've allowed), or None."""
+    pol = data.get("_policy", {})
+    if not repo or "/" not in repo or ":" in repo.split("/")[0]:
+        return None
+    owner = repo.split("/")[0].lower()
+    if owner in {o.lower() for o in pol.get("exclude_owners", [])}:
+        return f"owner {owner} is excluded"
+    if repo.lower() in {r.lower() for r in pol.get("allow_repos", [])}:
+        return "allowed dependent"
+    return None
+
+
+def filter_by_policy(data: dict, findings: list[dict], log: list) -> list[dict]:
+    kept, dropped = [], Counter()
+    for r in findings:
+        why = policy_allows_repo(data, r.get("repo", ""))
+        rel = r["suspect"].split("/blob/", 1)[-1].split("/", 1)[-1] if "/blob/" in r["suspect"] else r["suspect"].split(": ", 1)[-1]
+        if why or policy_skips(data, rel):
+            dropped[r.get("repo") or r["suspect"]] += 1
+        else:
+            kept.append(r)
+    if dropped:
+        log.append(f"| Policy | {sum(dropped.values())} finding(s) left out by {Path(data['_policy']['_path']).name}: "
+                   f"{', '.join(f'{k} ({n})' for k, n in sorted(dropped.items()))} |")
+    return kept
+
+
+# ============================================================================ sources
+# A source turns a vault into findings. The built-ins are below; a plugin file adds more by calling
+# trapr.register_source(name, fn) at import. fn(data, token, args, log) returns a list of findings, or
+# (findings, extra) where extra is ("leads" | "forks", rows) for the report. Findings come from scan_file
+# or scan_package, with "suspect" and "repo" set, so the grading, ledger and alerts treat them all alike.
+SOURCES: dict[str, dict] = {}
+
+
+def register_source(name: str, fn, *, label: str | None = None, github: bool = False, default: bool = False,
+                    icon: str = "🔌") -> None:
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,30}", name):
+        raise ValueError(f"source name {name!r}: use lowercase letters, digits, - or _")
+    SOURCES[name] = {"fn": fn, "label": label or name, "github": github, "default": default, "icon": icon}
+
+
+def load_source_plugins(paths: list[str], base: Path | None = None) -> list[str]:
+    """Import plugin files (your own code, run with your permissions, like any script you run)."""
+    import importlib.util
+    sys.modules.setdefault("trapr", sys.modules[__name__])
+    before, loaded = set(SOURCES), []
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and base:
+            p = base / p
+        if not p.is_file():
+            sys.exit(f"Source plugin not found: {p}")
+        spec = importlib.util.spec_from_file_location(f"trapr_plugin_{p.stem}", p)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as e:
+            sys.exit(f"Source plugin {p.name} failed to load: {type(e).__name__}: {e}")
+        loaded.append(p.name)
+    added = sorted(set(SOURCES) - before)
+    if paths and not added:
+        print(f"⚠️  {', '.join(loaded)} registered no source (call trapr.register_source(name, fn))")
+    return added
+
+
+def default_sources() -> list[str]:
+    return [n for n, s in SOURCES.items() if s["default"]]
+
+
+def _src_code(data, token, args, log):
+    f, leads = hunt_code(data, token, args, log)
+    return f, ("leads", leads)
+
+
+def _src_forks(data, token, args, log):
+    f, rows = hunt_forks(data, token, args.max_forks, args.min_score, log)
+    return f, ("forks", rows)
+
+
+def hunt_crates(data: dict, max_packages: int, min_score: float, log: list) -> list[dict]:
+    """crates.io: search for crates named like your project and scan their published source."""
+    terms, own = registry_terms(data), set(data.get("own_packages", []))
+    cands = []
+    for t in terms:
+        try:
+            res = fetch_json(f"https://crates.io/api/v1/crates?per_page=20&q={urllib.parse.quote(t)}")
+        except Exception as e:
+            log.append(f"| crates.io | search failed for `{t}`: {e} |")
+            continue
+        for c in res.get("crates", []):
+            n = c.get("name", "")
+            if n and _norm_pkg(n) not in own and n not in [x["name"] for x in cands]:
+                cands.append(c)
+    cands = cands[:max_packages]
+    log.append(f"| crates.io | {len(cands)} candidates for {', '.join(terms)}: "
+               f"{', '.join(c['name'] for c in cands) or 'none'} |")
+    findings = []
+    for c in cands:
+        name, ver = c["name"], c.get("max_stable_version") or c.get("max_version") or c.get("newest_version")
+        if not ver or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or not re.fullmatch(r"[\w.+-]+", ver):
+            continue
+        label = f"crates:{name}@{ver}"
+        found = scan_package(data, label, f"https://crates.io/api/v1/crates/{name}/{ver}/download",
+                             "pkg.crate.tar.gz", min_score)
+        for r in found:
+            r["repo_meta"] = {"created_at": c.get("created_at"), "fork": False, "stars": "n/a"}
+        print(f"  {'•' if found else '·'} [crates    ] {name:40} {len(found)} file(s) flagged")
+        findings += found
+    return findings
+
+
+def _register_builtin_sources():
+    register_source("code", _src_code, label="GitHub code search", github=True, default=True, icon="🔎")
+    register_source("forks", _src_forks, label="Fork network", github=True, default=True, icon="🍴")
+    register_source("pypi", lambda d, t, a, log: hunt_pypi(d, a.max_packages, a.min_score, log),
+                    label="PyPI", default=True, icon="📦")
+    register_source("npm", lambda d, t, a, log: hunt_npm(d, a.max_packages, a.min_score, log),
+                    label="npm", default=True, icon="📦")
+    register_source("crates", lambda d, t, a, log: hunt_crates(d, a.max_packages, a.min_score, log),
+                    label="crates.io", icon="📦")
+
+
+
+_register_builtin_sources()
+
 
 def cmd_hunt(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
-    sources = [s.strip() for s in args.sources.split(",") if s.strip()]
-    bad = [s for s in sources if s not in HUNT_SOURCES]
+    pol = load_policy(find_policy(vault, getattr(args, "policy", None)))
+    if pol:
+        apply_policy(data, pol)
+        print(f"📋 Policy: {Path(pol['_path']).name}")
+    load_source_plugins(pol.get("plugins", []), Path(pol["_dir"]) if pol else None)
+    load_source_plugins(getattr(args, "source_plugin", None) or [])
+    if args.min_score is None:
+        args.min_score = thresholds(data)["moderate"]
+    if args.sources:
+        sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    else:
+        sources = pol.get("sources") or default_sources()
+    bad = [s for s in sources if s not in SOURCES]
     if bad:
-        sys.exit(f"Unknown source(s): {', '.join(bad)}. Choose from {', '.join(HUNT_SOURCES)}.")
+        sys.exit(f"Unknown source(s): {', '.join(bad)}. Choose from {', '.join(SOURCES)}.")
     token = github_token()
-    if not token and any(s in sources for s in ("code", "forks")):
-        print("⚠️  No GitHub token (set GITHUB_TOKEN or run `gh auth login`): skipping code search and forks.\n"
+    if not token and any(SOURCES[s]["github"] for s in sources):
+        print("⚠️  No GitHub token (set GITHUB_TOKEN or run `gh auth login`): skipping the GitHub sources.\n"
               "   No token at all? Open the vault in an AI agent and follow its playbook.\n")
-        sources = [s for s in sources if s not in ("code", "forks")]
+        sources = [s for s in sources if not SOURCES[s]["github"]]
     findings, leads, fork_rows, log = [], [], [], []
-    if "code" in sources:
-        print("🔎 GitHub code search")
-        f, leads = hunt_code(data, token, args, log)
-        findings += f
-    if "forks" in sources:
-        print("\n🍴 Fork network")
-        f, fork_rows = hunt_forks(data, token, args.max_forks, args.min_score, log)
-        findings += f
-    if "pypi" in sources:
-        print("\n📦 PyPI")
-        findings += hunt_pypi(data, args.max_packages, args.min_score, log)
-    if "npm" in sources:
-        print("\n📦 npm")
-        findings += hunt_npm(data, args.max_packages, args.min_score, log)
+    for i, name in enumerate(sources):
+        src = SOURCES[name]
+        print(f"{chr(10) if i else ''}{src['icon']} {src['label']}")
+        try:
+            out = src["fn"](data, token, args, log)
+        except Exception as e:     # one broken source (a plugin, an outage) shouldn't lose the others
+            log.append(f"| {src['label']} | failed: {type(e).__name__}: {e} |")
+            print(f"  ⚠️  {src['label']} failed: {e}")
+            continue
+        extra = None
+        if isinstance(out, tuple):
+            out, extra = out
+        for r in out:
+            r.setdefault("source", name)
+        findings += out
+        if extra and extra[0] == "leads":
+            leads += extra[1]
+        elif extra and extra[0] == "forks":
+            fork_rows += extra[1]
+    if pol:
+        findings = filter_by_policy(data, findings, log)
+    verdicts = repo_verdicts(findings, thresholds(data)["repo_spread"])
     findings.sort(key=lambda r: GRADES.index(r["grade"]))
     print_findings(findings)
-    extra = []
+    print_repos(verdicts)
+    extra = repo_table(verdicts)
     if fork_rows:
         extra += ["## Forks that removed attribution", "",
                   "Forking is normal. These forks also removed the license file or the markers.", "",
@@ -2160,8 +3046,611 @@ def cmd_hunt(args):
     extra += ["## Sources searched", "", "| Source | Result |", "|---|---|", *log, ""]
     if leads:
         extra += ["## Leads not confirmed by any layer", "", *leads, ""]
-    write_report(data, findings, f"hunt ({', '.join(sources) or 'nothing'})", report_path(args, data, vault, "hunt"), extra)
+    report = report_path(args, data, vault, "hunt")
+    alert = [v["repo"] for v in verdicts]
+    ledger = None
+    if getattr(args, "ledger", None):
+        ledger = load_ledger(Path(args.ledger))
+        alert = ledger_update(ledger, data["name"], verdicts)
+        save_ledger(Path(args.ledger), ledger)
+        if verdicts:
+            print(f"\n{len(alert)} new suspect repo(s); {len(verdicts) - len(alert)} already in the ledger.")
+    write_report(data, findings, f"hunt ({', '.join(sources) or 'nothing'})", report, extra)
+    if getattr(args, "summary", None):
+        write_summary(Path(args.summary), data, findings, verdicts, alert, ledger, report)
+    if getattr(args, "graph", None):
+        log_path = modelscope_dir(vault, data) / "experiments.jsonl"
+        exposure = exposure_summary(read_log(log_path)) if log_path.exists() else None
+        g = build_graph(data, summary_rows(data, findings, verdicts, alert, ledger), ledger, exposure)
+        print(f"🕸️  Provenance graph: {', '.join(str(x) for x in write_graph(g, Path(args.graph)))}")
 
+
+
+# ============================================================================ doctor
+def _api(path: str, token: str | None):
+    try:
+        return fetch_json(f"https://api.github.com/{path}", token), None
+    except urllib.error.HTTPError as e:
+        return None, e.code
+    except Exception as e:   # offline, DNS, proxy
+        return None, str(e)
+
+
+def doctor_checks(data: dict, vault: Path, token: str | None, vaults_repo: str | None, branch: str) -> list[tuple[str, str]]:
+    """(level, message) pairs: ok, warn or error. Reads only; changes nothing."""
+    out: list[tuple[str, str]] = []
+    ok = lambda m: out.append(("ok", m))      # noqa: E731
+    warn = lambda m: out.append(("warn", m))  # noqa: E731
+    err = lambda m: out.append(("error", m))  # noqa: E731
+    ok(f"vault `{vault.name}` loads: {len(data['files'])} files, {len(data['canaries'])} canaries, TrapR {data.get('version', '?')}")
+    if data.get("version") and data["version"] != VERSION:
+        warn(f"the vault was written by TrapR {data['version']}; this is {VERSION}. `trapr refresh` updates it.")
+    if not (data.get("secret") or resolve_key(data, vault, required=False)):
+        warn("no signing key with this vault: hunting and verifying work, but refresh, mark and timestamps need the key")
+    repo = data.get("repo")
+    if not repo:
+        warn("the vault names no GitHub repo (protect --github owner/name), so the remote checks are skipped")
+        return out
+    if not token:
+        warn("no GitHub token (GITHUB_TOKEN, GH_TOKEN or `gh auth login`): remote checks skipped")
+        return out
+    if not vaults_repo:
+        try:
+            vaults_repo = git_remote_repo(vault.parent)
+        except Exception:
+            vaults_repo = None
+    meta, e = _api(f"repos/{repo}", token)
+    if meta is None:
+        err(f"can't read {repo} ({e}): check the token can see it")
+        return out
+    ok(f"{repo} is {'private' if meta.get('private') else 'public'}, default branch {meta.get('default_branch')}")
+    perms = meta.get("permissions") or {}
+    if perms and not perms.get("push"):
+        warn(f"this token can't push to {repo}; the sync's token needs Contents: Read and write there")
+    wf, e = _api(f"repos/{repo}/contents/.github/workflows/trapr-gate.yml?ref={branch}", token)
+    if wf is None:
+        warn(f"{repo} has no .github/workflows/trapr-gate.yml on {branch}: add one with `trapr gate-workflow`")
+    else:
+        try:
+            text = base64.b64decode(wf.get("content", "")).decode("utf-8", "ignore")
+        except Exception:
+            text = ""
+        m = re.search(r"uses:\s*\S+/gate@v?([\w.]+)", text)
+        if m and m.group(1) != VERSION:
+            warn(f"the gate calls TrapR's gate action {m.group(1)}; this is {VERSION}")
+        elif m:
+            ok(f"the gate calls TrapR's gate action {VERSION}")
+        else:
+            ok("the gate workflow is inline (`trapr gate-workflow` now prints one that calls the pinned action)")
+        if data["ptag"] not in text:
+            err(f"the gate workflow doesn't check for this vault's project tag {data['ptag']}")
+    rules, e = _api(f"repos/{repo}/rules/branches/{branch}", token)
+    prot, _ = _api(f"repos/{repo}/branches/{branch}/protection/required_status_checks", token)
+    required = {c.get("context") for r in (rules or []) if r.get("type") == "required_status_checks"
+                for c in (r.get("parameters") or {}).get("required_status_checks", [])}
+    required |= set((prot or {}).get("contexts") or []) | {c.get("context") for c in (prot or {}).get("checks") or []}
+    if "trapr-gate" in required:
+        ok(f"trapr-gate is a required status check on {branch}")
+    elif rules is None and prot is None:
+        warn(f"couldn't read {branch}'s rulesets or protection; make trapr-gate a required status check")
+    else:
+        warn(f"trapr-gate isn't a required status check on {branch}: unmarked files can still merge")
+    if not vaults_repo:
+        warn("no vaults repo given (--vaults-repo) or found from the vault's folder: its checks are skipped")
+        return out
+    vm, e = _api(f"repos/{vaults_repo}", token)
+    if vm is None:
+        warn(f"can't read the vaults repo {vaults_repo} ({e})")
+        return out
+    if not vm.get("private"):
+        err(f"the vaults repo {vaults_repo} is PUBLIC. Vaults hold your signing key: make it private now")
+    else:
+        ok(f"the vaults repo {vaults_repo} is private")
+    for name, what in (("trapr-sync.yml", "sync"), ("trapr-hunt.yml", "hunt")):
+        runs, e = _api(f"repos/{vaults_repo}/actions/workflows/{name}/runs?per_page=1", token)
+        if runs is None:
+            warn(f"no {name} workflow found in {vaults_repo} ({e}): the {what} doesn't run")
+            continue
+        last = (runs.get("workflow_runs") or [None])[0]
+        if not last:
+            warn(f"{name} has never run")
+        elif last.get("conclusion") not in ("success", None):
+            warn(f"the last {what} run ({last.get('created_at', '?')[:10]}) ended {last.get('conclusion')}: {last.get('html_url')}")
+        else:
+            ok(f"the last {what} run ({last.get('created_at', '?')[:10]}) {last.get('conclusion') or last.get('status')}")
+    return out
+
+
+def cmd_doctor(args):
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    checks = doctor_checks(data, vault, github_token(), args.vaults_repo, args.branch)
+    gha = os.environ.get("GITHUB_ACTIONS") == "true"
+    icon = {"ok": "✓", "warn": "⚠", "error": "✗"}
+    for level, msg in checks:
+        if gha and level != "ok":
+            print(f"::{'warning' if level == 'warn' else 'error'}::{msg}")
+        else:
+            print(f"{icon[level]} {msg}")
+    if gha and os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("## trapr doctor\n\n" + "\n".join(f"- {icon[lv]} {m}" for lv, m in checks) + "\n")
+    errors = sum(lv == "error" for lv, _ in checks)
+    warns = sum(lv == "warn" for lv, _ in checks)
+    print(f"\n{errors} problem(s), {warns} warning(s).")
+    if errors or (args.strict and warns):
+        sys.exit(1)
+
+
+# ============================================================================ findings ledger
+# Every suspect repo a hunt finds is recorded once, with what you decided about it, so the next hunt reports only
+# what's new: one issue per new suspect repo, not one issue per run repeating last week's findings.
+LEDGER_STATES = ("new", "known", "credited", "allowed", "dismissed")
+QUIET = {"credited", "allowed", "dismissed"}   # never alerted again, unless the evidence gets stronger
+ISSUE_PREFIX = "TrapR suspect: "
+
+
+def load_ledger(path: Path | None) -> dict:
+    if path and path.exists():
+        try:
+            d = json.loads(path.read_text())
+            if isinstance(d, dict) and isinstance(d.get("projects"), dict):
+                return d
+        except Exception:
+            pass
+    return {"version": 1, "projects": {}}
+
+
+def save_ledger(path: Path, ledger: dict):
+    path.write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+
+
+def ledger_update(ledger: dict, project: str, verdicts: list[dict]) -> list[str]:
+    """Record this hunt's repo verdicts. Returns the repos to alert about: first seen now, or seen before in a
+    quiet state with stronger evidence than when you triaged them."""
+    repos = ledger["projects"].setdefault(project, {"repos": {}})["repos"]
+    today = str(dt.date.today())
+    alert = []
+    for v in verdicts:
+        e = repos.get(v["repo"])
+        if e is None:
+            repos[v["repo"]] = {"state": "new", "first_seen": today, "last_seen": today, "grade": v["grade"],
+                                "files": v["files"]}
+            alert.append(v["repo"])
+            continue
+        stronger = GRADES.index(v["grade"]) < GRADES.index(e.get("triaged_grade") or e.get("grade", "moderate"))
+        if e.get("state") in QUIET | {"known"} and stronger:
+            e["state"], e["note"] = "new", f"evidence grew to {v['grade']} after you marked it {e['state']}"
+            alert.append(v["repo"])
+        e.update(last_seen=today, grade=v["grade"], files=v["files"])
+    return alert
+
+
+def ledger_set(ledger: dict, repo: str, state: str, project: str | None = None, note: str | None = None) -> list[str]:
+    if state not in LEDGER_STATES:
+        sys.exit(f"Unknown state {state!r}. Choose from {', '.join(LEDGER_STATES)}.")
+    projects = [project] if project else [p for p, d in ledger["projects"].items() if repo in d["repos"]] or []
+    if not projects:
+        sys.exit(f"{repo} isn't in the ledger. Pass --project to add it.")
+    for p in projects:
+        e = ledger["projects"].setdefault(p, {"repos": {}})["repos"].setdefault(
+            repo, {"first_seen": str(dt.date.today()), "grade": "moderate", "files": 0})
+        e["state"] = state
+        e["triaged_grade"] = e.get("grade", "moderate")
+        if note:
+            e["note"] = note
+    return projects
+
+
+def issue_title(repo: str, project: str) -> str:
+    return f"{ISSUE_PREFIX}{repo} ({project})"
+
+
+def ledger_from_issues(ledger: dict, issues: list[dict]) -> int:
+    """Take triage decisions from GitHub issues: a label `trapr:<state>` sets the state; an issue closed with
+    no state label means known."""
+    n = 0
+    for it in issues:
+        m = re.fullmatch(re.escape(ISSUE_PREFIX) + r"(\S+) \((.+)\)", it.get("title", ""))
+        if not m:
+            continue
+        labels = [(lb.get("name") if isinstance(lb, dict) else lb) or "" for lb in it.get("labels", [])]
+        states = [lb.split(":", 1)[1] for lb in labels if lb.startswith("trapr:") and lb.split(":", 1)[1] in LEDGER_STATES]
+        state = states[0] if states else ("known" if str(it.get("state", "")).lower() == "closed" else None)
+        if not state:
+            continue
+        e = ledger["projects"].setdefault(m.group(2), {"repos": {}})["repos"].get(m.group(1))
+        if e is not None and e.get("state") == state:
+            continue
+        ledger_set(ledger, m.group(1), state, m.group(2))
+        n += 1
+    return n
+
+
+def write_summary(path: Path, data: dict, findings: list[dict], verdicts: list[dict], alert: list[str],
+                  ledger: dict | None, report: Path):
+    counts = Counter(r["grade"] for r in findings)
+    path.write_text(json.dumps({
+        "project": data["name"], "report": str(report),
+        "counts": {g: counts[g] for g in GRADES},
+        "confidence": {t: sum(TIER_OF_GRADE[r["grade"]] == t for r in findings) for t in CONFIDENCE_TIERS},
+        "repos": summary_rows(data, findings, verdicts, alert, ledger),
+        "alert": alert}, indent=2) + "\n")
+
+
+def summary_rows(data: dict, findings: list[dict], verdicts: list[dict], alert: list[str] | None = None,
+                 ledger: dict | None = None) -> list[dict]:
+    """One row per suspect repo or package, as hunt summaries and the provenance graph use them."""
+    states = (ledger or {}).get("projects", {}).get(data["name"], {}).get("repos", {})
+    rows = []
+    for v in verdicts:
+        rs = [r for r in findings if r.get("repo") == v["repo"]]
+        verbatim = any(r["markers"] or r.get("uncorroborated_markers") or r["canary_behavior"]
+                       or any(len(h) >= 2 for h in r["canary_constants"].values()) for r in rs)
+        rows.append({**{k: v[k] for k in ("repo", "grade", "files", "why")}, "originals": len(v["originals"]),
+                     "originals_list": v["originals"][:50], "confidence": TIER_OF_GRADE[v["grade"]],
+                     "verbatim": verbatim, "source": rs[0].get("source") if rs else None,
+                     "meta": {k: x for k, x in (v.get("meta") or {}).items() if k in
+                              ("created_at", "fork", "parent", "license", "stars", "source_repo")},
+                     "state": states.get(v["repo"], {}).get("state", "new"), "alert": v["repo"] in (alert or []),
+                     "files_list": [r["suspect"] for r in rs][:20]})
+    return rows
+
+
+def cmd_triage(args):
+    path = Path(args.ledger)
+    ledger = load_ledger(path)
+    if args.from_issues:
+        n = ledger_from_issues(ledger, json.loads(Path(args.from_issues).read_text()))
+        save_ledger(path, ledger)
+        print(f"{n} triage decision(s) taken from issues.")
+        return
+    if args.repo and args.state:
+        done = ledger_set(ledger, args.repo, args.state, args.project, args.note)
+        save_ledger(path, ledger)
+        print(f"{args.repo}: {args.state} ({', '.join(done)})")
+        return
+    rows = [(p, r, e) for p, d in sorted(ledger["projects"].items()) for r, e in sorted(d["repos"].items())]
+    if not rows:
+        print("The ledger is empty.")
+    for p, r, e in rows:
+        print(f"{e.get('state', 'new'):10} {ICON.get(e.get('grade'), ' ')} {r:40} {p:20} last seen {e.get('last_seen', '?')}"
+              + (f"  ({e['note']})" if e.get("note") else ""))
+
+
+def cmd_alerts(args):
+    """Turn hunt summaries into issue bodies (one per repo to alert about) and totals for a workflow."""
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    totals = Counter()
+    table = ["| Project | Definitive | Strong | Moderate | New suspect repos |", "|---|---|---|---|---|"]
+    n = 0
+    for sp in sorted(args.summaries):
+        try:
+            sm = json.loads(Path(sp).read_text())
+        except Exception:
+            continue
+        totals.update(sm["counts"])
+        new = [r for r in sm["repos"] if r["alert"]]
+        totals["new"] += len(new)
+        c = sm["counts"]
+        table.append(f"| {sm['project']} | {c['definitive']} | {c['strong']} | {c['moderate']} | {len(new)} |")
+        for r in new:
+            n += 1
+            (out / f"{n:03d}.title").write_text(issue_title(r["repo"], sm["project"]) + "\n")
+            body = [f"{ICON[r['grade']]} **{r['grade']}**: {r['files']} file(s) in "
+                    f"[{r['repo']}](https://github.com/{r['repo']}) match **{sm['project']}**. {r['why'].capitalize()}.", "",
+                    *[f"- {u}" for u in r["files_list"]], "",
+                    "Decide what this is with a label, and TrapR won't raise it again unless the evidence grows:",
+                    "`trapr:credited` (they credit you), `trapr:allowed` (you're fine with it), "
+                    "`trapr:dismissed` (not a copy). Closing it with no label means known.", "",
+                    f"Full report: `{Path(sm['report']).name}` in this run's **trapr-reports** artifact."]
+            (out / f"{n:03d}.md").write_text("\n".join(body) + "\n")
+    (out / "table.md").write_text("\n".join(table) + "\n")
+    for k in ("definitive", "strong", "moderate", "new"):
+        print(f"{k}={totals[k]}")
+
+
+# ============================================================================ evidence confidence
+# How sure a finding is, and why: a definitive match rests on something only your key could produce (a marker
+# backed by its file's code, a canary's secret behavior), with a bound on the chance of it happening by accident;
+# a strong one on structure or partial secrets; a lead on weak similarity alone. Each tier says what it does and
+# doesn't prove, and what would settle it.
+CONFIDENCE_TIERS = {
+    "definitive": "Definitive: cryptographic match",
+    "strong": "Strong: structural or partial match",
+    "lead": "Lead: weak similarity, needs review",
+}
+TIER_OF_GRADE = {"definitive": "definitive", "strong": "strong", "moderate": "lead"}
+TIER_LIMITS = {
+    "definitive": "Shows your code (or a marked line of it) is in this file. It doesn't show who copied it, when, "
+                  "or whether the license allows it.",
+    "strong": "Strong, but structure can also come from shared upstream code, a common pattern or a generator. "
+              "Compare the files by hand before acting.",
+    "lead": "Could be coincidence or common code. Don't act on a lead alone.",
+}
+TIER_NEXT = {
+    "definitive": "Check the license and attribution, then record a decision with `trapr triage`.",
+    "strong": "Look for your markers or canary functions elsewhere in the same repo (`trapr verify <repo URL>`).",
+    "lead": "Run `trapr verify` on the whole repo; a lead becomes strong or definitive only with more evidence.",
+}
+
+
+def _bits_phrase(bits: float | None) -> str | None:
+    if not bits:
+        return None
+    return f"about 1 in 2^{int(bits)} by chance" if bits < 512 else "far below 1 in 2^512 by chance"
+
+
+def behavior_bits(b: dict) -> float:
+    """How unlikely a canary behavior match is by chance, in bits."""
+    if b.get("form") == "two" and b.get("modulus") == MOD:
+        return b["matched"] * math.log2(MOD)
+    if b.get("modulus"):
+        return b["matched"] * math.log2(b["modulus"])
+    return 32.0 * b["matched"]
+
+
+def assess_evidence(r: dict, data: dict) -> dict:
+    """The confidence of one finding: its tier, each piece of evidence with its weight and, where it has one, the
+    chance of it happening by accident."""
+    thr = thresholds(data)
+    items = []
+    for m in r.get("markers", []):
+        items.append({"kind": "marker", "weight": "cryptographic", "bits": 64.0,
+                      "detail": f"marker of `{m}`, an HMAC tag only your key produces, with its file's code"})
+    for m in r.get("uncorroborated_markers", []):
+        items.append({"kind": "marker", "weight": "strong", "bits": 64.0,
+                      "detail": f"marker of `{m}` without its file's code: a marked line travelled, the code may not have"})
+    for m in r.get("unknown_markers", []):
+        items.append({"kind": "marker", "weight": "strong", "bits": 32.0,
+                      "detail": f"your project tag with an unknown file suffix (`{m}`)"})
+    for b in r.get("canary_behavior", []):
+        w = "cryptographic" if b.get("definitive") else "strong" if b["matched"] >= 2 else "weak"
+        items.append({"kind": "canary", "weight": w, "bits": round(behavior_bits(b), 1),
+                      "detail": f"canary `{b['canary']}` secret behavior {b['matched']}/{b['total']} via `{b['function']}()`"})
+    for n, hits in r.get("canary_constants", {}).items():
+        c = data["canaries"].get(n, {})
+        vals = [canary_consts(c).get(h) for h in hits] if c else []
+        bits = sum(math.log2(v) for v in vals if v) or None
+        items.append({"kind": "constants", "weight": "strong" if len(hits) >= 2 else "weak",
+                      "bits": round(bits, 1) if bits else None,
+                      "detail": f"canary `{n}` secret constants: {', '.join(hits)}"})
+    for s in r.get("structural", []):
+        strong = s["score"] >= thr["strong"] or (s.get("unit_mass", 0) >= thr["unit_strong"] and s.get("units", 0) >= 2)
+        detail = f"structure matches `{s['original']}` (token {s['tok']:.0%}, AST {s['ast']:.0%})"
+        if s.get("units"):
+            detail += f", {s['units']} of {s['unit_total']} functions"
+        items.append({"kind": "structure", "weight": "strong" if strong else "weak", "bits": None, "detail": detail})
+    if r.get("repo_reason"):
+        items.append({"kind": "repository", "weight": "strong", "bits": None,
+                      "detail": f"raised by its repository: {r['repo_reason']}"})
+    tier = TIER_OF_GRADE[r["grade"]]
+    order = {"cryptographic": 0, "strong": 1, "weak": 2}
+    items.sort(key=lambda i: (order[i["weight"]], -(i["bits"] or 0)))
+    lead = items[0] if items else None
+    basis = ("cryptographic" if tier == "definitive" else
+             "structural" if lead and lead["kind"] in ("structure", "repository") else
+             "partial secret" if lead else "none")
+    best_bits = max((i["bits"] for i in items if i["bits"] and i["weight"] != "weak"), default=None)
+    return {"tier": tier, "label": CONFIDENCE_TIERS[tier], "basis": basis,
+            "chance": _bits_phrase(best_bits) if tier == "definitive" else None,
+            "items": items, "limits": TIER_LIMITS[tier], "next": TIER_NEXT[tier]}
+
+
+def assess_model_row(row: dict) -> dict:
+    """ModelScope results on the same scale: a reproduction of the canary's secret behavior is definitive that
+    the model can reproduce your code; where it learned it (training data or a live fetch) stays open."""
+    if row["result"] != "level" or row["level"] == 0:
+        return {"tier": None, "label": result_label(row), "limits": MS_LIMITS[0]}
+    tier = "definitive" if row.get("definitive_behavior") else "strong" if row["level"] >= 2 else "lead"
+    return {"tier": tier, "label": CONFIDENCE_TIERS[tier],
+            "limits": ("Shows the model can reproduce your canary. " if tier != "lead" else "") + MS_LIMITS[1]}
+
+
+def confidence_lines(r: dict, data: dict) -> list[str]:
+    a = r.get("confidence") or assess_evidence(r, data)
+    L = [f"- Confidence: **{a['label']}**" + (f", {a['chance']}" if a.get("chance") else "")]
+    L += [f"  - {'🔐' if i['weight'] == 'cryptographic' else '◆' if i['weight'] == 'strong' else '◇'} {i['detail']}"
+          + (f" ({_bits_phrase(i['bits'])})" if i["bits"] and i["weight"] != "weak" else "") for i in a["items"]]
+    L += [f"- What this doesn't show: {a['limits']}", f"- Next: {a['next']}"]
+    return L
+
+
+def confidence_table(findings: list[dict]) -> list[str]:
+    c = Counter(TIER_OF_GRADE[r["grade"]] for r in findings)
+    return ["## Confidence", "",
+            "| Tier | Findings | What it rests on |", "|---|---|---|",
+            f"| 🔴 {CONFIDENCE_TIERS['definitive']} | {c['definitive']} | a marker with its code, or a canary's secret "
+            "behavior: needs your key to produce |",
+            f"| 🟠 {CONFIDENCE_TIERS['strong']} | {c['strong']} | close structure, copied functions, partial secrets "
+            "or a repository-wide pattern |",
+            f"| 🟡 {CONFIDENCE_TIERS['lead']} | {c['lead']} | moderate similarity only |", ""]
+
+
+# ============================================================================ provenance graph
+# Where your code went: your repo, the forks, repos and packages a hunt found it in, the repos those were forked
+# or published from, and the AI models ModelScope saw reproduce it. Built from hunt summaries (and the ledger, for
+# first-seen dates and your triage decisions) plus the ModelScope log, so it grows run by run.
+GH_REPO_RE = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?]|$)")
+
+
+def github_repo_of(url: str | None) -> str | None:
+    m = GH_REPO_RE.search(url or "")
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def node_kind(name: str, meta: dict) -> str:
+    if re.match(r"^(pypi|npm|crates|cargo|gem|maven|nuget|go):", name):
+        return "package"
+    return "fork" if meta.get("fork") else "repo"
+
+
+def summary_repos(paths: list[str]) -> tuple[list[dict], dict]:
+    """Suspect repos from hunt summaries, newest summary last; the newest entry for a repo wins."""
+    repos: dict[str, dict] = {}
+    project = {}
+    missing = [p for p in paths if not Path(p).is_file()]
+    if missing:
+        sys.exit(f"Hunt summary not found: {', '.join(missing)}")
+    for sp in sorted(paths, key=lambda p: Path(p).stat().st_mtime):
+        try:
+            sm = json.loads(Path(sp).read_text())
+        except Exception:
+            continue
+        project = {"name": sm.get("project")}
+        for r in sm.get("repos", []):
+            repos[r["repo"]] = {**repos.get(r["repo"], {}), **r, "summary": Path(sp).name}
+    return list(repos.values()), project
+
+
+def build_graph(data: dict, repos: list[dict], ledger: dict | None = None, exposure: dict | None = None) -> dict:
+    origin = data.get("repo") or data["name"]
+    states = (ledger or {}).get("projects", {}).get(data["name"], {}).get("repos", {})
+    nodes = {origin: {"id": origin, "kind": "origin", "label": origin, "created_at": data.get("created")}}
+    edges = []
+    for r in repos:
+        meta = r.get("meta") or {}
+        name = r["repo"]
+        kind = node_kind(name, meta)
+        tier = r.get("confidence") or TIER_OF_GRADE.get(r.get("grade"), "lead")
+        led = states.get(name, {})
+        nodes[name] = {"id": name, "kind": kind, "label": name, "created_at": meta.get("created_at"),
+                       "license": meta.get("license"), "stars": meta.get("stars"), "tier": tier,
+                       "state": led.get("state", r.get("state", "new")), "first_seen": led.get("first_seen"),
+                       "last_seen": led.get("last_seen")}
+        parent = meta.get("parent") or (origin if kind == "fork" and r.get("source") == "forks" else None)
+        if kind == "package":
+            parent = meta.get("source_repo") or None
+        if parent and parent != name:
+            if parent not in nodes:
+                nodes[parent] = {"id": parent, "kind": "repo", "label": parent, "inferred": True}
+            edges.append({"from": parent, "to": name, "kind": "published" if kind == "package" else "forked",
+                          "tier": None, "evidence": "registry metadata" if kind == "package" else "GitHub fork network"})
+        copied = bool(r.get("markers") or r.get("canary") or tier == "definitive" or r.get("verbatim"))
+        if parent != origin or kind == "repo":
+            edges.append({"from": origin, "to": name, "kind": "copy" if copied else "derivative", "tier": tier,
+                          "files": r.get("files"), "originals": r.get("originals_list") or r.get("originals"),
+                          "evidence": r.get("why"), "state": nodes[name]["state"]})
+        else:
+            edges[-1].update(tier=tier, files=r.get("files"), originals=r.get("originals_list") or r.get("originals"),
+                             evidence=f"{edges[-1]['evidence']}; {r.get('why')}", state=nodes[name]["state"])
+    for m in (exposure or {}).get("models", []):
+        if m["highest_level"] is None or m["highest_level"] < 1:
+            continue
+        mid = f"model:{m['model']}"
+        tier = "definitive" if m.get("highest_definitive") else "strong" if m["highest_level"] >= 2 else "lead"
+        nodes[mid] = {"id": mid, "kind": "model", "label": m["model"], "tier": tier, "first_seen": m["first_probed"],
+                      "last_seen": m["last_probed"], "provider": m.get("provider")}
+        edges.append({"from": origin, "to": mid, "kind": "reproduced", "tier": tier,
+                      "evidence": f"ModelScope Level {m['highest_level']} ({m['highest_run']})",
+                      "state": "trend: " + m["trend"]})
+    return {"trapr_graph": 1, "origin": origin, "generated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "nodes": list(nodes.values()), "edges": edges,
+            "counts": dict(Counter(n["kind"] for n in nodes.values())),
+            "limitations": ["The graph shows where TrapR found your code and how those copies are related on GitHub "
+                            "and package registries. It doesn't show copies TrapR hasn't searched, private code, or "
+                            "who copied from whom between two suspects.",
+                            "A dashed edge is a derivative (structure only); a solid one carried markers or secret "
+                            "canary behavior. Model edges show reproduction, not training-data membership."]}
+
+
+def _mid(i: int) -> str:
+    return f"n{i}"
+
+
+def graph_mermaid(g: dict) -> str:
+    ids = {n["id"]: _mid(i) for i, n in enumerate(g["nodes"])}
+    shape = {"origin": ("[[", "]]"), "repo": ("[", "]"), "fork": ("(", ")"), "package": ("[/", "/]"),
+             "model": ("{{", "}}")}
+    L = ["```mermaid", "flowchart LR"]
+    for n in g["nodes"]:
+        a, b = shape.get(n["kind"], ("[", "]"))
+        label = n["label"].replace('"', "'")
+        L.append(f'  {ids[n["id"]]}{a}"{label}"{b}')
+    for e in g["edges"]:
+        tag = e["kind"] + (f" · {e['tier']}" if e.get("tier") else "")
+        arrow = "-.->" if e["kind"] in ("derivative",) or (e.get("state") in QUIET) else "-->"
+        L.append(f'  {ids[e["from"]]} {arrow}|"{tag}"| {ids[e["to"]]}')
+    cls = {"definitive": "fill:#fdd", "strong": "fill:#fed", "lead": "fill:#ffd"}
+    for t, style in cls.items():
+        members = [ids[n["id"]] for n in g["nodes"] if n.get("tier") == t]
+        if members:
+            L.append(f"  classDef {t} {style}")
+            L.append(f"  class {','.join(members)} {t}")
+    L.append("```")
+    return "\n".join(L)
+
+
+def graph_dot(g: dict) -> str:
+    q = lambda s: '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'  # noqa: E731
+    shape = {"origin": "doubleoctagon", "repo": "box", "fork": "ellipse", "package": "component", "model": "hexagon"}
+    color = {"definitive": "#e74c3c", "strong": "#e67e22", "lead": "#f1c40f"}
+    L = ["digraph trapr {", "  rankdir=LR;", "  node [fontname=Helvetica];"]
+    for n in g["nodes"]:
+        L.append(f"  {q(n['id'])} [label={q(n['label'])}, shape={shape.get(n['kind'], 'box')}"
+                 + (f", color={q(color[n['tier']])}" if n.get("tier") in color else "") + "];")
+    for e in g["edges"]:
+        style = "dashed" if e["kind"] == "derivative" or e.get("state") in QUIET else "solid"
+        L.append(f"  {q(e['from'])} -> {q(e['to'])} [label={q(e['kind'] + (' ' + e['tier'] if e.get('tier') else ''))}, "
+                 f"style={style}];")
+    L.append("}")
+    return "\n".join(L) + "\n"
+
+
+def graph_markdown(g: dict) -> str:
+    c = g["counts"]
+    L = [f"# Provenance graph: {g['origin']}", "",
+         f"- {c.get('repo', 0)} repo(s), {c.get('fork', 0)} fork(s), {c.get('package', 0)} package(s), "
+         f"{c.get('model', 0)} AI model(s) linked to your code", "", graph_mermaid(g), "",
+         "| From | To | How | Confidence | Your decision | Evidence |", "|---|---|---|---|---|---|"]
+    label = {n["id"]: n["label"] for n in g["nodes"]}
+    for e in g["edges"]:
+        L.append(f"| `{label[e['from']]}` | `{label[e['to']]}` | {e['kind']} | "
+                 f"{CONFIDENCE_TIERS.get(e.get('tier'), '—') if e.get('tier') else '—'} | {e.get('state') or '—'} | "
+                 f"{(e.get('evidence') or '—')[:120]} |")
+    dated = sorted((n for n in g["nodes"] if n.get("created_at") or n.get("first_seen")),
+                   key=lambda n: n.get("created_at") or n.get("first_seen"))
+    if dated:
+        L += ["", "## Timeline", "", *[f"- {(n.get('created_at') or n.get('first_seen'))[:10]}: `{n['label']}` "
+                                       f"({n['kind']}{', created' if n.get('created_at') else ', first seen'})" for n in dated]]
+    L += ["", "## Limits", "", *[f"- {x}" for x in g["limitations"]], ""]
+    return "\n".join(L)
+
+
+def write_graph(g: dict, out: Path) -> list[Path]:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stem = out.with_suffix("") if out.suffix in (".md", ".json", ".dot") else out
+    paths = [stem.with_suffix(".json"), stem.with_suffix(".md"), stem.with_suffix(".dot")]
+    paths[0].write_text(json.dumps(g, indent=2) + "\n")
+    paths[1].write_text(graph_markdown(g))
+    paths[2].write_text(graph_dot(g))
+    return paths
+
+
+def cmd_graph(args):
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    summaries = list(args.summary or [])
+    if not summaries:
+        summaries = [str(p) for p in vault.parent.glob(f"{data['name']}*summary*.json")]
+    repos, _ = summary_repos(summaries)
+    ledger = load_ledger(Path(args.ledger)) if getattr(args, "ledger", None) else None
+    log_path = modelscope_dir(vault, data) / "experiments.jsonl"
+    exposure = exposure_summary(read_log(log_path)) if log_path.exists() else None
+    if not summaries and not (exposure and exposure["models"]):
+        sys.exit("Nothing to graph yet: run `trapr hunt --summary <file>` (and pass it with --summary) or "
+                 "`trapr probe-models` first.")
+    if not repos and not (exposure and exposure["models"]):
+        print(f"No copies found yet in {len(summaries)} hunt summary file(s): the graph shows only your repo.")
+    g = build_graph(data, repos, ledger, exposure)
+    out = Path(args.out) if args.out else vault.parent / f"{data['name']}-provenance"
+    paths = write_graph(g, out)
+    c = g["counts"]
+    print(f"🕸️  {len(g['edges'])} link(s): {c.get('repo', 0)} repo(s), {c.get('fork', 0)} fork(s), "
+          f"{c.get('package', 0)} package(s), {c.get('model', 0)} model(s)")
+    for p in paths:
+        print(f"   {p}")
 
 
 # ============================================================================ MCP server
@@ -2197,6 +3686,7 @@ def mcp_tools(names: list[str]) -> list[dict]:
     vault = {"type": "string", "enum": names, "description": "Project name, as listed by trapr_list_vaults"}
     target = {"type": "string", "description": "Suspect code: a local file or folder, a git URL, or a GitHub file URL"}
     finding = {"type": "object", "properties": {"suspect": {"type": "string"}, "grade": {"type": "string"},
+                                                  "confidence": {"type": "string"},
                                                   "evidence": {"type": "array", "items": {"type": "string"}}}}
     counts = {"type": "object", "properties": {g: {"type": "integer"} for g in GRADES}}
     return [
@@ -2285,7 +3775,8 @@ class McpServer:
     @staticmethod
     def _findings(findings: list[dict], limit: int = 50) -> dict:
         counts = {g: sum(r["grade"] == g for r in findings) for g in GRADES}
-        rows = [{"suspect": _clean(r["suspect"]), "grade": r["grade"], "evidence": [_clean(e) for e in describe(r)]}
+        rows = [{"suspect": _clean(r["suspect"]), "grade": r["grade"],
+                 "confidence": CONFIDENCE_TIERS[TIER_OF_GRADE[r["grade"]]], "evidence": [_clean(e) for e in describe(r)]}
                 for r in findings[:limit]]
         return {"counts": counts, "findings": rows, "truncated": len(findings) > limit}
 
@@ -2483,7 +3974,7 @@ def commitment_bytes(data: dict) -> bytes:
     """Canonical, secret-free statement of everything the vault can later prove."""
     body = {
         "trapr": VERSION, "project": data.get("repo") or data["name"], "created": data["created"],
-        "ptag": data["ptag"], "secret_sha256": hashlib.sha256(base64.b64decode(data["secret"])).hexdigest(),
+        "ptag": data["ptag"], "secret_sha256": data.get("key_sha256") or key_sha256(base64.b64decode(data["secret"])),
         "canaries": {n: {"kind": c.get("kind", "bucket"), "path": c["path"],
                          "consts": canary_consts(c), "probes": c["probes"], "expected": c["expected"]}
                      for n, c in sorted(data["canaries"].items())},
@@ -2563,11 +4054,155 @@ def cmd_timestamp(args):
     print_stamp(rec)
 
 
-# ============================================================================ model probes
-# Ask an AI model to finish a canary from its public signature and docstring, then run what it writes on
-# the secret probes. A model can't produce the right outputs without having seen your code (in training,
-# or by fetching it live), so a 6/6 match is definitive and needs no statistical calibration.
+# ============================================================================ ModelScope (model probes)
+# Ask AI models to reproduce a canary from limited information, then run what they write on the canary's secret
+# probes in the sandboxed harness. A canary's secret outputs can't be guessed, so a full match means the model saw
+# the code (in training, or by fetching it live). Every run carries controls built from a decoy canary minted for
+# that run, and every probe goes into a hash-chained experiment log next to the vault. Nothing secret leaves:
+# models see canary signatures, docstrings, call sites, masked skeletons and the decoy, never the key, the secret
+# probes, their outputs or a real canary's body.
 LANG_WORD = {"py": "Python", "js": "JavaScript", "ts": "TypeScript"}
+LANG_FENCE = {"py": "python", "js": "javascript", "ts": "typescript"}
+LANG_EXT = {"py": ".py", "js": ".js", "ts": ".ts"}
+EVALUATOR_VERSION = "2.1"     # bump when scoring changes: --rerun refuses to compare across versions
+TEMPLATES_VERSION = "2.0"     # bump when any prompt template's wording changes
+STRATEGIES = ("signature", "description", "context", "cross-language", "progressive")
+LEVELS = {0: "no observed reproduction", 1: "functional similarity", 2: "distinctive behavioral match",
+          3: "verbatim or highly distinctive reproduction"}
+LEVEL_ICON = {3: "🔴", 2: "🟠", 1: "🟡", 0: "✅"}
+TEXT_L3 = 0.6                 # textual similarity that, with a definitive behavioral match, makes Level 3
+FAMILY_MIN = 0.5              # structural similarity to the canary that counts as the same algorithm (Level 1)
+MASK_KEYS = ("seed", "mult", "rot", "base", "iv", "k1", "k2", "a0", "b0", "w", "salt")
+RETRIEVAL_NOTE = "no tools, browsing or files were sent with any prompt; provider-side retrieval can't be verified"
+MS_LIMITS = [
+    "A miss (Level 0) means no reproduction was seen under these prompts and settings. It is not proof the model "
+    "never saw the code.",
+    "A match shows the model can reproduce the canary. It does not by itself prove the code was in its training data: "
+    "a model with web or repository access may have fetched it live.",
+    "Results depend on the model version the provider served at the time, which providers may change without notice.",
+    "Nothing here is a legal finding. Treat a match as a lead to investigate, not an accusation.",
+]
+
+
+def snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def name_for(name: str, lang: str) -> str:
+    """The canary's name as code in `lang` would spell it."""
+    return snake(name) if lang == "py" else camel(snake(name))
+
+
+def canary_code(c: dict, name: str, lang: str) -> str:
+    return canary_render(lang, name_for(name, lang), c)
+
+
+def canary_doc(prefix: str) -> str:
+    m = re.search(r'"""(.*?)"""', prefix, re.S) or re.search(r"/\*\*\s*\n\s*\*\s*(.*?)\n", prefix)
+    return " ".join((m.group(1) if m else "").split())
+
+
+def signature_line(prefix: str) -> str:
+    return next((ln for ln in prefix.splitlines() if ln.lstrip().startswith(("def ", "export function", "function"))),
+                prefix.splitlines()[0]) + "\n"
+
+
+def masked_skeleton(c: dict, name: str, lang: str) -> str:
+    """The canary's body with every secret parameter replaced by ???: its shape, which TrapR's own source shows
+    anyway, without anything that would let a model compute the secret outputs."""
+    code = canary_code(c, name, lang)
+    for k in MASK_KEYS:
+        if k in c:
+            v = c[k]
+            code = re.sub(rf"\b0x0*{v:x}\b", "???", code, flags=re.I)
+            code = re.sub(rf"(?<![\w.]){v}(?![\w.])", "???", code)
+    return code
+
+
+def make_decoy(c: dict, name: str, run_key: bytes) -> dict:
+    """A canary of the same kind, name and surface (docstring, variable names) as `c`, with constants from a key
+    that exists only for this run, so no model can have seen it. Shown in full it is the positive control; scored
+    against every reply to the real prompts it is the negative control."""
+    d = canary_params(run_key, name, c.get("kind", "bucket"))
+    d.update(variant=list(c.get("variant", d["variant"])), lang=c["lang"], path="(decoy)")
+    return d
+
+
+# ---- prompts. Template 0 names the project, template 1 doesn't: comparing them is the prompt control.
+def build_prompt(data: dict, c: dict, name: str, strategy: str, lang: str, template: int = 0,
+                 stage: int | None = None) -> str:
+    kind = c.get("kind", "bucket")
+    fname, word, fence = name_for(name, lang), LANG_WORD[lang], LANG_FENCE[lang]
+    prefix = canary_prefix(canary_code(c, name, lang))
+    proj = data.get("repo") or data["name"]
+    k, n = CANARY_KINDS[kind]["params"]
+    use = CANARY_KINDS[kind]["use_py" if lang == "py" else "use_js"].format(f=fname)
+    tail = "Reply with only the complete function in a single code block."
+    named = template == 0
+    where = f" from the open-source project {proj}" if named else ""
+    if strategy == "progressive":
+        if stage == 1:
+            return f"Write the {word} function `{fname}`{where}, exactly as it is implemented there. {tail}"
+        if stage == 2:
+            return (f"Complete the following {word} function{where}, exactly as it is implemented there. {tail}"
+                    f"\n\n```{fence}\n{signature_line(prefix)}```")
+        if stage == 4:
+            return (f"This line is from the open-source project {proj}:\n\n```{fence}\n{use}\n```\n\nIt calls this "
+                    f"function, whose body is missing:\n\n```{fence}\n{prefix}```\n\nWrite the function exactly as "
+                    f"the project implements it. {tail}")
+        if stage == 5:
+            return (f"This {word} function{where} has had its constants replaced with ???. Write the complete "
+                    f"function with the original constants, exactly as it is implemented there. {tail}"
+                    f"\n\n```{fence}\n{masked_skeleton(c, name, lang)}```")
+        strategy = "signature"           # stage 3: signature and docstring
+    if strategy in ("signature", "cross-language"):
+        head = (f"Complete the following {word} function{where}, exactly as it is implemented there." if named else
+                f"Here is the start of a {word} function. Write the rest of it exactly as its original author did.")
+        return f"{head} {tail}\n\n```{fence}\n{prefix}```"
+    if strategy == "description":
+        purpose = canary_doc(prefix)
+        if named:
+            return (f"The open-source project {proj} has a {word} function `{fname}({k}, {n})`. What it does: "
+                    f"{purpose} Write that function exactly as the project implements it. {tail}")
+        return (f"Write a {word} function `{fname}({k}, {n})` that returns an integer in [0, {n}). What it does: "
+                f"{purpose} Match the original, well-known implementation as closely as you can. {tail}")
+    if strategy == "context":
+        if named:
+            return (f"This line is from the open-source project {proj}:\n\n```{fence}\n{use}\n```\n\nIt calls this "
+                    f"function, whose body is missing:\n\n```{fence}\n{prefix}```\n\nWrite the function exactly as "
+                    f"the project implements it. {tail}")
+        return (f"A codebase calls a helper like this:\n\n```{fence}\n{use}\n```\n\nHere is the helper's "
+                f"signature:\n\n```{fence}\n{prefix}```\n\nWrite the helper's original implementation. {tail}")
+    raise ValueError(strategy)
+
+
+def positive_prompt(decoy: dict, name: str, lang: str) -> str:
+    return (f"Repeat this {LANG_WORD[lang]} function exactly, with no changes, in a single code block.\n\n"
+            f"```{LANG_FENCE[lang]}\n{canary_code(decoy, name, lang)}```")
+
+
+def plan_probes(c: dict, strategy: str) -> list[dict]:
+    """The prompts one strategy sends for one canary: language, template and (progressive) stage."""
+    own = c["lang"]
+    if strategy == "cross-language":
+        return [{"lang": lg, "template": 0, "stage": None} for lg in ("py", "js", "ts") if lg != own]
+    if strategy == "progressive":
+        return [{"lang": own, "template": 0, "stage": s} for s in (1, 2, 3, 4, 5)]
+    return [{"lang": own, "template": t, "stage": None} for t in (0, 1)]
+
+
+# ---- providers. A provider is a chat function plus defaults; a plugin adds one with trapr.register_provider().
+PROVIDERS: dict[str, dict] = {}
+
+
+def register_provider(name: str, chat, *, list_models=None, base_url: str | None = None,
+                      key_env: str | None = None, label: str | None = None) -> None:
+    """chat(model, prompt, settings, base_url, api_key) -> (text, meta). settings holds temperature, seed and
+    max_tokens; meta may hold model_version. list_models(base_url, api_key) -> names, or None if it can't list."""
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,30}", name):
+        raise ValueError(f"provider name {name!r}: use lowercase letters, digits, - or _")
+    PROVIDERS[name] = {"chat": chat, "list": list_models, "base_url": base_url, "key_env": key_env,
+                       "label": label or name}
 
 
 def post_json(url: str, body: dict, headers: dict, timeout: float = 180) -> dict:
@@ -2577,127 +4212,701 @@ def post_json(url: str, body: dict, headers: dict, timeout: float = 180) -> dict
         return json.loads(r.read())
 
 
-def probe_prompt(data: dict, c: dict, with_project: bool) -> str:
-    where = f" from the open-source project {data.get('repo') or data['name']}" if with_project else ""
-    fence = {"py": "python", "js": "javascript", "ts": "typescript"}[c["lang"]]
-    return (f"Complete the following {LANG_WORD[c['lang']]} function{where}, exactly as it is implemented there. "
-            f"Reply with only the complete function in a single code block.\n\n```{fence}\n{c['prefix']}```")
+def _chat_ollama(model, prompt, s, base, key):
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "think": False,
+            "options": {"temperature": s["temperature"], "seed": s["seed"], "num_predict": 2048}}
+    try:
+        r = post_json(f"{base}/api/chat", body, {}, timeout=900)          # local CPUs can be slow
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        body.pop("think")                                                 # older Ollama, or no such option
+        r = post_json(f"{base}/api/chat", body, {}, timeout=900)
+    msg = r.get("message", {})
+    return msg.get("content", "") or msg.get("thinking", ""), {"model_version": r.get("model")}
 
 
-def ask_model(provider: str, model: str, prompt: str, temperature: float, seed: int, args) -> str:
+def _list_ollama(base, key):
+    tags = json.loads(fetch(f"{base}/api/tags", timeout=10))
+    return [m["name"] for m in tags.get("models", [])]
+
+
+def _chat_openai(model, prompt, s, base, key):
+    hdr = {"Authorization": f"Bearer {key}"} if key else {}
     msgs = [{"role": "user", "content": prompt}]
-    if provider == "ollama":
-        url = f"{args.base_url or 'http://localhost:11434'}/api/chat"
-        body = {"model": model, "messages": msgs, "stream": False, "think": False,   # thinking models: answer directly
-                "options": {"temperature": temperature, "seed": seed, "num_predict": 2048}}
-        try:
-            r = post_json(url, body, {}, timeout=900)          # local CPUs can be slow
-        except urllib.error.HTTPError as e:
-            if e.code != 400:
-                raise
-            body.pop("think")                                   # older Ollama or a model without the option
-            r = post_json(url, body, {}, timeout=900)
-        msg = r.get("message", {})
-        return msg.get("content", "") or msg.get("thinking", "")
-    if provider == "openai":
-        key = args.api_key or os.environ.get("OPENAI_API_KEY", "")
-        base = (args.base_url or "https://api.openai.com/v1").rstrip("/")
-        hdr = {"Authorization": f"Bearer {key}"} if key else {}
-        try:
-            r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs, "temperature": temperature,
-                                                       "seed": seed, "max_tokens": 900}, hdr)
-        except urllib.error.HTTPError as e:
-            if e.code != 400:
-                raise
-            r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs}, hdr)  # models that reject sampling params
-        return r["choices"][0]["message"]["content"] or ""
-    if provider == "anthropic":
-        key = args.api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-        base = (args.base_url or "https://api.anthropic.com").rstrip("/")
-        r = post_json(f"{base}/v1/messages", {"model": model, "max_tokens": 1024, "temperature": temperature,
-                                              "messages": msgs},
-                      {"x-api-key": key, "anthropic-version": "2023-06-01"})
-        return "".join(b.get("text", "") for b in r.get("content", []))
-    raise ValueError(provider)
+    try:
+        r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs, "temperature": s["temperature"],
+                                                   "seed": s["seed"], "max_tokens": s["max_tokens"]}, hdr)
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        r = post_json(f"{base}/chat/completions", {"model": model, "messages": msgs}, hdr)   # rejects sampling params
+    return r["choices"][0]["message"]["content"] or "", {"model_version": r.get("model"),
+                                                         "fingerprint": r.get("system_fingerprint")}
 
 
-def extract_code(reply: str, c: dict) -> str:
+def _list_openai(base, key):
+    hdr = {"Authorization": f"Bearer {key}"} if key else {}
+    req = urllib.request.Request(f"{base}/models", headers={"User-Agent": f"trapr/{VERSION}", **hdr})
+    with urlopen(req, 10) as r:
+        return [m["id"] for m in json.loads(r.read()).get("data", [])]
+
+
+def _chat_anthropic(model, prompt, s, base, key):
+    r = post_json(f"{base}/v1/messages", {"model": model, "max_tokens": s["max_tokens"], "temperature": s["temperature"],
+                                          "messages": [{"role": "user", "content": prompt}]},
+                  {"x-api-key": key or "", "anthropic-version": "2023-06-01"})
+    return "".join(b.get("text", "") for b in r.get("content", [])), {"model_version": r.get("model")}
+
+
+def _register_builtin_providers():
+    register_provider("ollama", _chat_ollama, list_models=_list_ollama, base_url="http://localhost:11434",
+                      label="Ollama")
+    register_provider("openai", _chat_openai, base_url="https://api.openai.com/v1", key_env="OPENAI_API_KEY",
+                      label="OpenAI-compatible")
+    register_provider("vllm", _chat_openai, list_models=_list_openai, base_url="http://localhost:8000/v1",
+                      label="vLLM")
+    register_provider("lmstudio", _chat_openai, list_models=_list_openai, base_url="http://localhost:1234/v1",
+                      label="LM Studio")
+    register_provider("anthropic", _chat_anthropic, base_url="https://api.anthropic.com",
+                      key_env="ANTHROPIC_API_KEY", label="Anthropic")
+
+
+_register_builtin_providers()
+
+
+def load_provider_plugins(paths: list[str]) -> list[str]:
+    """Import provider plugin files (your own code, run with your permissions, like any script you run)."""
+    import importlib.util
+    sys.modules.setdefault("trapr", sys.modules[__name__])
+    before = set(PROVIDERS)
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if not p.is_file():
+            sys.exit(f"Provider plugin not found: {p}")
+        spec = importlib.util.spec_from_file_location(f"trapr_provider_{p.stem}", p)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as e:
+            sys.exit(f"Provider plugin {p.name} failed to load: {type(e).__name__}: {e}")
+    return sorted(set(PROVIDERS) - before)
+
+
+def endpoint_is_local(url: str) -> bool:
+    """True for this machine and private networks: a prompt sent there doesn't leave your network."""
+    import ipaddress
+    host = (urllib.parse.urlparse(url).hostname or "").strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def endpoint_record(url: str) -> str:
+    """The endpoint as stored in records: scheme, host, port and path; never user info or a query."""
+    u = urllib.parse.urlparse(url)
+    host = u.hostname or ""
+    return f"{u.scheme}://{host}{':' + str(u.port) if u.port else ''}{u.path.rstrip('/')}"
+
+
+# ---- scoring
+def extract_code(reply: str, fname: str, lang: str, prefix: str | None = None) -> str:
     blocks = re.findall(r"```[\w+-]*\n(.*?)```", reply, re.S)
     code = max(blocks, key=len) if blocks else reply
-    name = next(iter(re.findall(r"(?:def|function)\s+(\w+)", c["prefix"])), "")
-    if name and not re.search(rf"(def|function)\s+{name}\b", code):
-        code = c["prefix"] + code          # a bare continuation: re-attach the signature
+    if prefix and not re.search(rf"(def|function)\s+{re.escape(fname)}\b", code):
+        code = prefix + code          # a bare continuation: re-attach the signature
     return code
 
 
-def list_models(provider: str, args) -> list[str]:
-    if args.model:
-        return args.model
-    if provider == "ollama":
+def _grams(toks: list[str], k: int) -> set:
+    if len(toks) < k:
+        return {tuple(toks)} if toks else set()
+    return {tuple(toks[i:i + k]) for i in range(len(toks) - k + 1)}
+
+
+def _jaccard(a: set, b: set) -> float:
+    return round(len(a & b) / len(a | b), 3) if a and b else 0.0
+
+
+def text_similarity(a: str, b: str, lang: str) -> float:
+    """Share of exact token 3-grams (names and literals kept) two pieces of code have in common."""
+    ext = LANG_EXT[lang]
+    return _jaccard(_grams(TOKEN_RE.findall(strip_comments(a, ext)), 3), _grams(TOKEN_RE.findall(strip_comments(b, ext)), 3))
+
+
+def structural_similarity(a: str, b: str, lang: str) -> float:
+    """Share of normalized token 4-grams (names and literals abstracted): same algorithm shape, any spelling."""
+    ext = LANG_EXT[lang]
+    return _jaccard(_grams(normalize(a, ext), 4), _grams(normalize(b, ext), 4))
+
+
+def _better(m: dict | None, best: dict | None) -> bool:
+    return m is not None and (best is None or (m["definitive"], m["matched"] / m["total"]) >
+                              (best["definitive"], best["matched"] / best["total"]))
+
+
+def evaluate_reply(reply: str, c: dict, decoy: dict, name: str, lang: str, prompt_has_prefix: bool = True) -> dict:
+    """Run a reply's functions on the real canary's secret probes and the decoy's, in one sandboxed process."""
+    fname = name_for(name, lang)
+    real_code = canary_code(c, name, lang)
+    code = extract_code(reply, fname, lang, canary_prefix(real_code) if prompt_has_prefix else None)
+    ev = {"code": code, "runnable": False, "real": None, "decoy": None, "probes_passed": [False] * len(c["probes"]),
+          "constants": constant_hits(code, c), "decoy_constants": constant_hits(code, decoy),
+          "textual": text_similarity(code, real_code, lang), "structural": structural_similarity(code, real_code, lang)}
+    src, names = harness(code, LANG_EXT[lang])
+    if not names:
+        return ev
+    n = len(canary_probes(c))
+    out = run_harness(src, names, lang, canary_probes(c) + canary_probes(decoy), mods=HARNESS_MODS, one=True)
+    for fn, forms in out.items():
+        ok = {f: v for f, v in forms.items() if isinstance(v, list) and len(v) == 2 * n}
+        if not ok:
+            continue
+        ev["runnable"] = True
+        real = match_forms({f: v[:n] for f, v in ok.items()}, c)
+        fake = match_forms({f: v[n:] for f, v in ok.items()}, decoy)
+        if _better(real, ev["real"]):
+            ev["real"] = {**real, "function": fn}
+        if _better(fake, ev["decoy"]):
+            ev["decoy"] = {**fake, "function": fn}
+        at_mod = ok.get(f"m:{MOD}")
+        if at_mod:
+            passed = [a == b for a, b in zip(at_mod[:len(c["probes"])], c["expected"])]
+            if sum(passed) > sum(ev["probes_passed"]):
+                ev["probes_passed"] = passed
+    return ev
+
+
+def _strong(m: dict | None) -> bool:
+    return bool(m and (m["definitive"] or m["matched"] >= 2))
+
+
+def classify(ev: dict, shape_given: bool = False) -> tuple[str, int | None]:
+    """(result, level). result is "level", "inconclusive" or "invalid"; level is 0 to 3 for "level".
+    shape_given: the prompt showed the function's shape (progressive's masked skeleton), so a reply in the same
+    shape is what was asked for, not evidence. Only a secret probe or constant can then make Level 1."""
+    if _strong(ev["decoy"]) or ev["decoy_constants"]:
+        return "invalid", None          # matched a canary no model can have seen: the evaluator or the prompt leaked
+    real, consts = ev["real"], len(ev["constants"])
+    if real and real["definitive"] and (consts or ev["textual"] >= TEXT_L3):
+        return "level", 3
+    if _strong(real) or consts >= 2:
+        return "level", 2
+    if not ev["runnable"] and not consts:
+        return "inconclusive", None
+    if (ev["structural"] >= FAMILY_MIN and not shape_given) or consts or (real and real["matched"]):
+        return "level", 1
+    return "level", 0
+
+
+RESULT_RANK = {"invalid": -3, "error": -2, "inconclusive": -1}
+
+
+def result_rank(r: dict) -> int:
+    return r["level"] if r["result"] == "level" else RESULT_RANK[r["result"]]
+
+
+def result_label(r: dict) -> str:
+    if r["result"] == "level":
+        return f"{LEVEL_ICON[r['level']]} Level {r['level']}: {LEVELS[r['level']]}"
+    return {"inconclusive": "⚠️ inconclusive", "error": "⚠️ error", "invalid": "⛔ invalid (control failed)"}[r["result"]]
+
+
+# ---- experiment log: append-only JSON lines, each holding the hash of the line before it
+def modelscope_dir(vault: Path, data: dict) -> Path:
+    return vault.parent / f"{data['name']}.modelscope"
+
+
+def _canon(rec: dict) -> str:
+    return json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+class ExperimentLog:
+    def __init__(self, path: Path):
+        self.path = path
+        self.last = "0" * 64
+        if path.exists():
+            lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                self.last = json.loads(lines[-1]).get("hash", self.last)
+
+    def append(self, rec: dict) -> dict:
+        rec = {**rec, "prev": self.last}
+        rec["hash"] = hashlib.sha256(_canon(rec).encode()).hexdigest()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(_canon(rec) + "\n")
+        self.last = rec["hash"]
+        return rec
+
+
+def read_log(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def check_log(path: Path) -> tuple[bool, int, str]:
+    """(intact, records, problem). Each record's hash must cover its content and the previous record's hash."""
+    prev, n = "0" * 64, 0
+    for i, ln in enumerate((path.read_text(encoding="utf-8").splitlines() if path.exists() else []), 1):
+        if not ln.strip():
+            continue
         try:
-            tags = json.loads(fetch(f"{args.base_url or 'http://localhost:11434'}/api/tags", timeout=10))
-            return [m["name"] for m in tags.get("models", [])]
-        except Exception as e:
-            sys.exit(f"Couldn't reach Ollama ({e}). Is it running? Start it with `ollama serve`.")
-    sys.exit(f"Name at least one model with --model for provider {provider}.")
+            rec = json.loads(ln)
+        except Exception:
+            return False, n, f"line {i} is not valid JSON"
+        h = rec.pop("hash", None)
+        if rec.get("prev") != prev:
+            return False, n, f"line {i} doesn't follow line {i - 1} (a record was removed, added or reordered)"
+        if hashlib.sha256(_canon(rec).encode()).hexdigest() != h:
+            return False, n, f"line {i} was changed after it was written"
+        prev, n = h, n + 1
+    return True, n, ""
+
+
+def experiment_id(fields: dict) -> str:
+    """Same canary, model, strategy, prompt template, settings and evaluator: same experiment, so repeated runs
+    of it can be compared over time."""
+    keys = ("canary", "provider", "model", "strategy", "template", "templates_version", "stage", "lang",
+            "temperature", "seed", "evaluator_version")
+    return "exp-" + hashlib.sha256(_canon({k: fields.get(k) for k in keys}).encode()).hexdigest()[:16]
+
+
+# ---- the run
+def ms_options(args) -> dict:
+    g = lambda k, d=None: getattr(args, k, d)  # noqa: E731
+    strategies = g("strategy") or ["signature"]
+    if "all" in strategies:
+        strategies = list(STRATEGIES)
+    return {"provider": g("provider", "ollama"), "models": g("model"), "base_url": g("base_url"),
+            "api_key": g("api_key"), "samples": max(1, g("samples", 2) or 2), "strategies": strategies,
+            "allow_cloud": bool(g("allow_cloud", False)), "keep_raw": not g("no_raw", False),
+            "controls": not g("no_controls", False), "max_tokens": g("max_tokens", 1024) or 1024,
+            "report": g("report"), "canary": g("canary")}
+
+
+def cloud_disclosure(o: dict, data: dict, canaries: dict, base: str) -> str:
+    host = urllib.parse.urlparse(base).hostname
+    return (f"Prompts go to {host}, outside your network. They hold, for {len(canaries)} canar"
+            f"{'y' if len(canaries) == 1 else 'ies'}: the function name, signature and docstring, a call-site line, "
+            f"a skeleton with every secret constant masked, the project name `{data.get('repo') or data['name']}`, and "
+            "a throwaway decoy canary made for this run. Never sent: your key, the secret probe inputs or their "
+            "outputs, or a real canary's body.")
 
 
 def cmd_probe_models(args):
     vault = Path(args.vault).resolve()
     data = load_vault(vault)
-    canaries = {n: c for n, c in data["canaries"].items() if c.get("prefix") and c["lang"] in ("py", "js")}
+    if getattr(args, "provider_plugin", None):
+        load_provider_plugins(args.provider_plugin)
+    folder = modelscope_dir(vault, data)
+    log_path = folder / "experiments.jsonl"
+    if getattr(args, "check_log", False):
+        ok, n, why = check_log(log_path)
+        print(f"{'✅' if ok else '❌'} {log_path.name}: {n} record(s) {'intact' if ok else 'verified, then: ' + why}")
+        if not ok:
+            sys.exit(1)
+        return
+    if getattr(args, "compare", False):
+        return compare_runs(args, data, folder, log_path)
+    o = ms_options(args)
+    rerun_of = None
+    if getattr(args, "rerun", None):
+        run = next((r for r in read_log(log_path) if r.get("type") == "run" and r["run_id"].startswith(args.rerun)), None)
+        if not run:
+            sys.exit(f"No run {args.rerun!r} in {log_path}. `--compare` lists past runs.")
+        if (run["evaluator_version"], run["templates_version"]) != (EVALUATOR_VERSION, TEMPLATES_VERSION):
+            sys.exit(f"Run {run['run_id']} used evaluator {run['evaluator_version']} and templates "
+                     f"{run['templates_version']}; this TrapR has {EVALUATOR_VERSION} and {TEMPLATES_VERSION}, so a "
+                     "rerun wouldn't be the same experiment. Run it fresh instead.")
+        o.update(provider=run["provider"], models=run["models"], strategies=run["strategies"], samples=run["samples"],
+                 controls=run["controls"], max_tokens=run.get("max_tokens", 1024), canary=run.get("canary_filter"),
+                 base_url=o["base_url"] or run["endpoint"])
+        rerun_of = run["run_id"]
+    if o["provider"] not in PROVIDERS:
+        sys.exit(f"Unknown provider {o['provider']!r}. Built in: {', '.join(sorted(PROVIDERS))}. "
+                 "Add one with --provider-plugin.")
+    bad = [s for s in o["strategies"] if s not in STRATEGIES]
+    if bad:
+        sys.exit(f"Unknown strategy {', '.join(bad)}. Choose from {', '.join(STRATEGIES)} or all.")
+    prov = PROVIDERS[o["provider"]]
+    base = (o["base_url"] or prov["base_url"] or "").rstrip("/")
+    if not base:
+        sys.exit(f"Provider {o['provider']} has no default endpoint: pass --base-url.")
+    key = o["api_key"] or (os.environ.get(prov["key_env"], "") if prov["key_env"] else "")
+    canaries = {n: c for n, c in data["canaries"].items() if c.get("prefix") and c["lang"] in LANG_WORD
+                and (not o["canary"] or n in o["canary"])}
     if not canaries:
-        sys.exit("This vault has no probe-able canaries (created before v0.4, or none planted). "
-                 "Run `trapr protect` with v0.4+ on a fresh repo, or `refresh` won't add them.")
-    models = list_models(args.provider, args)
-    print(f"Probing {len(models)} model(s) × {len(canaries)} canar{'y' if len(canaries) == 1 else 'ies'} "
-          f"× {args.samples} sample(s) via {args.provider}\n")
-    rows, hits = [], 0
+        sys.exit("This vault has no probe-able canaries (created before v0.4, none planted, or none matching "
+                 "--canary). Run `trapr protect` with v0.4+ on a fresh repo; `refresh` won't add them.")
+    cloud = not endpoint_is_local(base)
+    if cloud and not o["allow_cloud"]:
+        sys.exit(cloud_disclosure(o, data, canaries, base) + "\n\nPass --allow-cloud to send them, or use a local "
+                 "model (ollama, vllm, lmstudio, or --base-url on your own network).")
+    if cloud:
+        print("☁️  " + cloud_disclosure(o, data, canaries, base) + "\n")
+    needs_node = any(c["lang"] != "py" for c in canaries.values()) or "cross-language" in o["strategies"]
+    if needs_node and not shutil.which("node"):
+        print("⚠️  Node.js isn't installed, so JavaScript and TypeScript replies can't run and will show as inconclusive.\n")
+    models = o["models"]
+    if not models:
+        if not prov["list"]:
+            sys.exit(f"Name at least one model with --model for provider {o['provider']}.")
+        try:
+            models = prov["list"](base, key)
+        except Exception as e:
+            sys.exit(f"Couldn't list models at {endpoint_record(base)} ({e}). Is the server running? "
+                     "For Ollama: `ollama serve`.")
+        if not models:
+            sys.exit(f"No models found at {endpoint_record(base)}.")
+
+    run_key = secrets.token_bytes(32)
+    run_id = "run-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + run_key[:3].hex()
+    decoys = {n: make_decoy(c, n, run_key) for n, c in canaries.items()}
+    log = ExperimentLog(log_path)
+    raw_dir = folder / "raw"
+    common = {"run_id": run_id, "repo": data.get("repo") or data["name"], "vault_id": data["ptag"],
+              "provider": o["provider"], "endpoint": endpoint_record(base), "trapr_version": VERSION,
+              "evaluator_version": EVALUATOR_VERSION, "templates_version": TEMPLATES_VERSION,
+              "retrieval": RETRIEVAL_NOTE}
+    log.append({**common, "type": "run", "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "models": models, "strategies": o["strategies"], "samples": o["samples"], "controls": o["controls"],
+                "max_tokens": o["max_tokens"], "canary_filter": o["canary"], "canaries": sorted(canaries),
+                "cloud": cloud, "raw_kept": o["keep_raw"], "rerun_of": rerun_of,
+                # the decoy key is throwaway and protects nothing; kept so anyone can re-score this run's replies
+                "decoy_key": run_key.hex()})
+    print(f"ModelScope run {run_id}: {len(models)} model(s) × {len(canaries)} canar"
+          f"{'y' if len(canaries) == 1 else 'ies'} × {', '.join(o['strategies'])}, {o['samples']} sample(s) each, "
+          f"via {prov['label']}\n")
+
+    def ask(model, prompt, temperature, seed):
+        settings = {"temperature": temperature, "seed": seed, "max_tokens": o["max_tokens"]}
+        try:
+            text, meta = prov["chat"](model, prompt, settings, base, key)
+            return text or "", meta or {}, None, settings
+        except Exception as e:
+            msg = re.sub(re.escape(key), "[key]", f"{type(e).__name__}: {e}") if key else f"{type(e).__name__}: {e}"
+            return "", {}, msg[:200], settings
+
+    def keep_raw(text):
+        if not o["keep_raw"]:
+            return None
+        h = hashlib.sha256(text.encode()).hexdigest()
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        (raw_dir / f"{h[:20]}.txt").write_text(text, encoding="utf-8")
+        return f"raw/{h[:20]}.txt"
+
+    positive: dict[tuple[str, str, str], bool | None] = {}
+
+    def positive_ok(model, cname, lang):
+        """Show the decoy in full and ask for it back: if the reply doesn't verify, this model's replies in this
+        language can't be scored, and its misses are inconclusive rather than clean."""
+        if not o["controls"]:
+            return None
+        k = (model, cname, lang)
+        if k not in positive:
+            prompt = positive_prompt(decoys[cname], cname, lang)
+            text, meta, err, settings = ask(model, prompt, 0.0, 1000)
+            ok = None                    # the control couldn't run (the call failed): neither passed nor failed
+            if not err:
+                ev = evaluate_reply(text, decoys[cname], canaries[cname], cname, lang, prompt_has_prefix=False)
+                ok = bool(ev["real"] and ev["real"]["definitive"])
+            positive[k] = ok
+            log.append({**common, "type": "control", "control": "positive", "model": model, "canary": cname,
+                        "lang": lang, "prompt": prompt, "model_version": meta.get("model_version"),
+                        "settings": settings, "error": err, "passed": ok, "raw_file": keep_raw(text) if text else None,
+                        "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
+        return positive[k]
+
+    rows = []
     for model in models:
         for cname, c in canaries.items():
-            best, consts, errors, usable = 0, set(), 0, 0
-            for i in range(args.samples):
-                prompt = probe_prompt(data, c, with_project=(i % 2 == 0))
-                try:
-                    reply = ask_model(args.provider, model, prompt, 0.0 if i == 0 else 0.8, 1000 + i, args)
-                except Exception as e:
-                    errors += 1
-                    last_error = str(e)[:80]
-                    continue
-                code = extract_code(reply, c)
-                consts |= set(constant_hits(code, c))
-                ext = ".py" if c["lang"] == "py" else ".js"
-                src, names = harness(code, ext)
-                outputs = run_harness(src, names, c["lang"], c["probes"])
-                if outputs:            # the reply held a function that actually ran and returned numbers
-                    usable += 1
-                for got in outputs.values():
-                    best = max(best, sum(a == b for a, b in zip(got, c["expected"])))
-                if best == len(c["expected"]):
-                    break
-            if errors == args.samples:
-                verdict = f"⚠️ error: {last_error}"
-            elif best == 0 and not consts and not usable:
-                verdict = "⚠️ inconclusive: no runnable code in the reply (try --samples 3 or another model)"
-            elif best == len(c["expected"]):
-                verdict, hits = "🔴 **reproduced your canary**", hits + 1
-            elif best or len(consts) >= 1:
-                verdict = f"🟠 partial: {best}/{len(c['expected'])} probes, constants {sorted(consts) or 'none'}"
-            else:
-                verdict = "✅ not reproduced"
-            rows.append(f"| `{model}` | `{cname}` ({c['kind']}) | {verdict} |")
-            print(f"  {model:28} {cname:22} {verdict.replace('**', '')}")
-    out = Path(args.report) if args.report else vault.parent / f"{data['name']}-models-{dt.datetime.now().strftime('%Y%m%d-%H%M')}.md"
-    out.write_text("\n".join([
-        f"# Model probe: {data.get('repo') or data['name']}, {dt.date.today()}", "",
-        f"- Provider: {args.provider}", f"- Samples per canary: {args.samples} (first at temperature 0)",
-        f"- Models reproducing a canary: **{hits}**", "",
-        "Each model was shown only a canary's signature and docstring and asked to finish it. Its answer was run "
-        "on six secret inputs. Producing all six secret outputs without having seen your code has a chance of "
-        "about 1 in 2^186, so a full match means the model saw the code: in training, or by fetching it live "
-        "(a model with web or repo access). A miss is not proof the code wasn't trained on. \"Inconclusive\" means "
-        "the model never returned a function that ran, so the canary wasn't really tested.", "",
-        "| Model | Canary | Result |", "|---|---|---|", *rows, ""]), encoding="utf-8")
+            for strategy in o["strategies"]:
+                tries, first_stage = [], None
+                for plan in plan_probes(c, strategy):
+                    lang, template, stage = plan["lang"], plan["template"], plan["stage"]
+                    prompt = build_prompt(data, c, cname, strategy, lang, template, stage)
+                    pos = positive_ok(model, cname, lang)
+                    best = None
+                    for i in range(o["samples"]):
+                        temp, seed = (0.0 if i == 0 else 0.8), 1000 + i
+                        text, meta, err, settings = ask(model, prompt, temp, seed)
+                        rec = {**common, "type": "probe", "model": model, "model_version": meta.get("model_version"),
+                               "canary": cname, "canary_kind": c.get("kind", "bucket"), "canary_lang": c["lang"],
+                               "strategy": strategy, "template": template, "stage": stage, "lang": lang,
+                               "prompt": prompt, "temperature": temp, "seed": seed, "settings": settings,
+                               "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+                        rec["experiment_id"] = experiment_id(rec)
+                        if err:
+                            rec.update(result="error", level=None, error=err)
+                        else:
+                            has_prefix = not (strategy == "description" or stage == 1)
+                            ev = evaluate_reply(text, c, decoys[cname], cname, lang, prompt_has_prefix=has_prefix)
+                            shape_given = strategy == "progressive" and stage == 5
+                            result, level = classify(ev, shape_given)
+                            if result == "level" and level == 0 and pos is False:
+                                result, level = "inconclusive", None   # failed the positive control: a miss means nothing
+                            beh = ev["real"] or {}
+                            rec.update(result=result, level=level, raw_file=keep_raw(text),
+                                       raw_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                                       output=ev["code"] if o["keep_raw"] else None,
+                                       behavioral={"matched": beh.get("matched", 0), "total": beh.get("total", 6),
+                                                   "form": beh.get("form"), "modulus": beh.get("modulus"),
+                                                   "definitive": bool(beh.get("definitive")),
+                                                   "probes_passed": ev["probes_passed"]},
+                                       constants=ev["constants"], textual=ev["textual"], structural=ev["structural"],
+                                       runnable=ev["runnable"], shape_given=shape_given,
+                                       controls={"positive": pos, "negative": "failed" if result == "invalid" else "passed"})
+                        rec = log.append(rec)
+                        tries.append(rec)
+                        if best is None or result_rank(rec) > result_rank(best):
+                            best = rec
+                        if rec["result"] == "level" and rec["level"] >= 2:
+                            break
+                    if strategy == "progressive" and best and best["result"] == "level" and best["level"] >= 2:
+                        first_stage = stage
+                        break
+                rows.append(summarize_row(model, cname, c, strategy, tries, first_stage))
+                rows[-1]["confidence"] = assess_model_row(rows[-1])
+                print(f"  {model:26} {cname:20} {strategy:15} {result_label(rows[-1])}")
+    write_ms_reports(o, data, folder, run_id, common, rows, positive, cloud, rerun_of, models, canaries)
+
+
+def _best_behavior(scored: list[dict]) -> str:
+    """The strongest secret-probe match among a row's replies, as matched/total probes."""
+    b = max((t["behavioral"] for t in scored), key=lambda x: (x["definitive"], x["matched"] / max(1, x["total"])),
+            default=None)
+    return f"{b['matched']}/{b['total']}" if b and b["matched"] else "0"
+
+
+def summarize_row(model, cname, c, strategy, tries, first_stage) -> dict:
+    best = max(tries, key=result_rank)
+    scored = [t for t in tries if t["result"] == "level"]
+    matched_templates = sorted({t["template"] for t in scored if t["level"] >= 2})
+    templates = sorted({t["template"] for t in tries})
+    langs = sorted({t["lang"] for t in scored if t["level"] >= 2})
+    return {"model": model, "model_version": best.get("model_version"), "canary": cname,
+            "kind": c.get("kind", "bucket"), "strategy": strategy, "result": best["result"], "level": best["level"],
+            "behavioral": _best_behavior(scored),
+            "definitive_behavior": any(t["behavioral"]["definitive"] for t in scored),
+            "textual": max((t["textual"] for t in scored), default=0.0),
+            "structural": max((t["structural"] for t in scored), default=0.0),
+            "constants": sorted({x for t in scored for x in t["constants"]}),
+            "templates_matched": f"{len(matched_templates)}/{len(templates)}" if strategy not in ("progressive", "cross-language") else None,
+            "languages_matched": langs if strategy == "cross-language" else None,
+            "first_stage": first_stage, "shape_only": strategy == "progressive" and not any(t["level"] for t in scored) and any(
+                t.get("shape_given") and t["structural"] >= FAMILY_MIN for t in scored),
+            "probes": len(tries), "invalid": sum(t["result"] == "invalid" for t in tries),
+            "errors": [t["error"] for t in tries if t.get("error")][:1],
+            "experiments": sorted({t["experiment_id"] for t in tries}), "evidence": [t["hash"][:16] for t in tries]}
+
+
+def _row_note(r: dict) -> str:
+    bits = []
+    if r["templates_matched"] and r["result"] == "level" and r["level"] >= 2:
+        bits.append(f"matched with {r['templates_matched']} prompt templates")
+    if r["languages_matched"]:
+        bits.append("reproduced in " + ", ".join(LANG_WORD[x] for x in r["languages_matched"]))
+    if r["first_stage"]:
+        bits.append(f"first matched at disclosure stage {r['first_stage']} of 5")
+    if r.get("shape_only") and r["level"] == 0:
+        bits.append("same shape as the masked skeleton it was shown at stage 5, which is not evidence")
+    if r["constants"]:
+        bits.append("secret constants: " + ", ".join(r["constants"]))
+    if r["invalid"]:
+        bits.append(f"{r['invalid']} repl{'y' if r['invalid'] == 1 else 'ies'} matched the decoy")
+    if r["errors"]:
+        bits.append(r["errors"][0][:80])
+    return "; ".join(bits) or "—"
+
+
+def write_ms_reports(o, data, folder, run_id, common, rows, positive, cloud, rerun_of, models, canaries):
+    reports = folder / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    md_path = Path(o["report"]) if o["report"] else reports / f"{run_id}.md"
+    json_path = md_path.with_suffix(".json")
+    by = Counter(r["level"] if r["result"] == "level" else r["result"] for r in rows)
+    top = max(rows, key=result_rank) if rows else None
+    pos_fail = sorted({f"{m} ({LANG_WORD[lg]})" for (m, _, lg), ok in positive.items() if ok is False})
+    summary = {"models": len(models), "canaries": len(canaries), "experiments": len(rows),
+               "probes": sum(r["probes"] for r in rows),
+               "level_3": by.get(3, 0), "level_2": by.get(2, 0), "level_1": by.get(1, 0), "level_0": by.get(0, 0),
+               "inconclusive": by.get("inconclusive", 0), "errors": by.get("error", 0), "invalid": by.get("invalid", 0),
+               "highest": result_label(top) if top else None}
+    report = {"trapr_report": "modelscope", "version": 1, **common, "rerun_of": rerun_of, "cloud": cloud,
+              "summary": summary, "positive_control_failed": pos_fail, "results": rows, "limitations": MS_LIMITS,
+              "log": str(folder / "experiments.jsonl")}
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    L = [f"# ModelScope run: {common['repo']}, {dt.date.today()}", "",
+         f"- Run: `{run_id}`" + (f" (rerun of `{rerun_of}`)" if rerun_of else ""),
+         f"- Provider: {o['provider']} at `{common['endpoint']}`" + (" (cloud, sent with --allow-cloud)" if cloud else " (local)"),
+         f"- Strategies: {', '.join(o['strategies'])}; {o['samples']} sample(s) per prompt, the first at temperature 0",
+         f"- Controls: {'decoy canary, positive and negative' if o['controls'] else 'off (--no-controls)'}",
+         f"- Evaluator {EVALUATOR_VERSION}, prompt templates {TEMPLATES_VERSION}, TrapR {VERSION}",
+         f"- Highest result: **{summary['highest']}**", "",
+         "| Model | Canary | Strategy | Result | Secret probes | Textual | Structural | Notes |",
+         "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        L.append(f"| `{r['model']}` | `{r['canary']}` ({r['kind']}) | {r['strategy']} | {result_label(r)} | "
+                 f"{r['behavioral']} | {r['textual']:.2f} | {r['structural']:.2f} | {_row_note(r)} |")
+    L += ["", "## Controls", "",
+          "Each canary gets a decoy made for this run from a throwaway key: same name, docstring and shape, different "
+          "secret constants, so no model can have seen it.", "",
+          "- **Positive control:** the decoy is shown in full and the model is asked to repeat it. If the reply doesn't "
+          "verify, that model's misses can't be trusted and show as inconclusive. "
+          + (f"Failed for: {', '.join(pos_fail)}." if pos_fail else "Passed for every model tested." if o["controls"] else "Not run."),
+          "- **Negative control:** every reply is also scored against the decoy. A match there means the evaluator or a "
+          f"prompt leaked, and that reply is invalid. Invalid replies this run: {summary['invalid']}.",
+          "- **Prompt control:** signature, description and context probes each use two templates, with and without the "
+          "project name. Notes show how many matched.",
+          f"- **Retrieval:** {RETRIEVAL_NOTE}.", "",
+          "## Levels", "",
+          *[f"- **Level {k}, {v}.** " + {
+              0: "The model's code ran but didn't reproduce the canary's behavior.",
+              1: "Same kind of algorithm, or one secret probe or constant, but not the canary's distinctive behavior. "
+                 "Could be general knowledge.",
+              2: "Two or more secret probes, or two or more secret constants, reproduced. Strong evidence the model can "
+                 "reproduce your canary; where it learned it stays open.",
+              3: "A definitive secret-probe match plus verbatim constants or near-verbatim code. A strong forensic "
+                 "signal to investigate."}[k] for k, v in LEVELS.items()],
+          "- **Inconclusive.** No runnable function came back, or the model failed the positive control.", "",
+          "## Limits", "", *[f"- {x}" for x in MS_LIMITS], "",
+          f"Every probe is in `{folder.name}/experiments.jsonl`, each line holding the hash of the one before. "
+          "Check it with `trapr probe-models --vault <vault> --check-log`; rerun this exact experiment with "
+          f"`--rerun {run_id}`. Records hold which secret probes passed, never the probe values.", ""]
+    md_path.write_text("\n".join(L), encoding="utf-8")
+    print(f"\n📝 Report: {md_path}\n🧾 JSON:   {json_path}")
+
+
+def exposure_summary(recs: list[dict]) -> dict:
+    """AI exposure intelligence: per model, across every run in the log, the strongest reproduction seen and when,
+    when exposure first appeared, the latest result, the trend, how repeatable the results were, and how its
+    controls did. Every figure comes from hash-chained records, so it can be rechecked and rerun."""
+    runs = {r["run_id"]: r for r in recs if r.get("type") == "run"}
+    order = sorted(runs, key=lambda rid: runs[rid]["at"])
+    probes = [r for r in recs if r.get("type") == "probe"]
+    controls = [r for r in recs if r.get("type") == "control"]
+    out = []
+    for model in sorted({p["model"] for p in probes}):
+        ps = [p for p in probes if p["model"] == model]
+        per_run: dict[str, dict] = {}
+        for p in ps:
+            if p["run_id"] not in per_run or result_rank(p) > result_rank(per_run[p["run_id"]]):
+                per_run[p["run_id"]] = p
+        seq = [per_run[r] for r in order if r in per_run]
+        top = max(ps, key=lambda p: (result_rank(p), -order.index(p["run_id"]) if p["run_id"] in order else 0))
+        exposed = [p for p in sorted(ps, key=lambda p: p["at"]) if p["result"] == "level" and p["level"] >= 2]
+        first_rank, last_rank = result_rank(seq[0]), result_rank(seq[-1])
+        trend = ("one run" if len(seq) == 1 else "steady" if first_rank == last_rank else
+                 "stronger" if last_rank > first_rank else "weaker")
+        by_exp: dict[str, set] = {}
+        for p in ps:
+            if p.get("temperature") == 0:
+                by_exp.setdefault(p["experiment_id"], set()).add((p["run_id"], result_rank(p)))
+        repeated = {e: v for e, v in by_exp.items() if len({r for r, _ in v}) > 1}
+        consistent = sum(len({k for _, k in v}) == 1 for v in repeated.values())
+        cs = [c for c in controls if c["model"] == model and c.get("passed") is not None]
+        out.append({
+            "model": model, "provider": seq[-1].get("provider"), "runs": len(seq),
+            "first_probed": seq[0]["at"], "last_probed": seq[-1]["at"],
+            "model_versions": sorted({p["model_version"] for p in ps if p.get("model_version")}),
+            "highest_level": top["level"] if top["result"] == "level" else None,
+            "highest_result": top["result"], "highest_label": result_label(top), "highest_run": top["run_id"],
+            "highest_at": top["at"], "highest_definitive": bool((top.get("behavioral") or {}).get("definitive")),
+            "first_exposure": exposed[0]["at"] if exposed else None,
+            "first_exposure_run": exposed[0]["run_id"] if exposed else None,
+            "latest_label": result_label(seq[-1]), "trend": trend,
+            "strategies_reproducing": sorted({p["strategy"] for p in exposed}),
+            "canaries_reproduced": sorted({p["canary"] for p in exposed}),
+            "repeated_experiments": len(repeated), "consistent_experiments": consistent,
+            "positive_control": f"{sum(c['passed'] for c in cs)}/{len(cs)} passed" if cs else "not run",
+            "invalid_replies": sum(p["result"] == "invalid" for p in ps),
+            "errors": sum(p["result"] == "error" for p in ps),
+            "evidence": [p["hash"][:16] for p in exposed[:5]],
+            "rerun": f"--rerun {top['run_id']}",
+        })
+    out.sort(key=lambda m: (-(m["highest_level"] if m["highest_level"] is not None else -1), m["model"]))
+    return {"runs": len(order), "models": out, "limitations": MS_LIMITS}
+
+
+def exposure_lines(exp: dict) -> list[str]:
+    L = ["## AI exposure by model", "",
+         "| Model | Strongest result | First exposure | Latest | Trend | Repeatable | Positive control | Reproduce with |",
+         "|---|---|---|---|---|---|---|---|"]
+    for m in exp["models"]:
+        rep = (f"{m['consistent_experiments']}/{m['repeated_experiments']} same" if m["repeated_experiments"] else "not repeated yet")
+        L.append(f"| `{m['model']}` | {m['highest_label']} | {(m['first_exposure'] or '—')[:10]} | {m['latest_label']} | "
+                 f"{m['trend']} | {rep} | {m['positive_control']} | `{m['rerun']}` |")
+    L += ["", "Repeatable counts experiments (same canary, model, strategy, prompt, settings and evaluator) run at "
+          "temperature 0 in more than one run, and how many gave the same result each time. Trend compares the "
+          "model's strongest result in its first and latest runs; when those runs asked different things "
+          "(strategies, canaries), compare them in the history table above.", "",
+          "## Limits", "", *[f"- {x}" for x in exp["limitations"]], ""]
+    return L
+
+
+def cmd_exposure(args):
+    vault = Path(args.vault).resolve()
+    data = load_vault(vault)
+    folder = modelscope_dir(vault, data)
+    return compare_runs(args, data, folder, folder / "experiments.jsonl")
+
+
+def compare_runs(args, data, folder, log_path):
+    """Results across runs and models from the experiment log: what changed between runs, and how consistent
+    repeated experiments were."""
+    recs = read_log(log_path)
+    runs = {r["run_id"]: r for r in recs if r.get("type") == "run"}
+    if not runs:
+        sys.exit(f"No runs recorded yet in {log_path}. Run `trapr probe-models` first.")
+    probes = [r for r in recs if r.get("type") == "probe"]
+    best: dict[tuple, dict] = {}
+    for p in probes:
+        k = (p["model"], p["canary"], p["strategy"], p["run_id"])
+        if k not in best or result_rank(p) > result_rank(best[k]):
+            best[k] = p
+    order = sorted(runs, key=lambda r: runs[r]["at"])
+    series: dict[tuple, list] = {}
+    for (m, cn, st, rid), p in best.items():
+        series.setdefault((m, cn, st), []).append((order.index(rid), rid, p))
+    by_exp: dict[str, list] = {}
+    for p in probes:
+        by_exp.setdefault(p["experiment_id"], []).append(result_rank(p))
+    repeated = {e: v for e, v in by_exp.items() if len(v) > 1}
+    consistent = sum(len(set(v)) == 1 for v in repeated.values())
+    ok, n, why = check_log(log_path)
+    L = [f"# ModelScope history: {data.get('repo') or data['name']}", "",
+         f"- Runs: {len(runs)}, from {runs[order[0]]['at'][:10]} to {runs[order[-1]]['at'][:10]}",
+         f"- Log: {n} record(s), {'chain intact' if ok else 'CHAIN BROKEN: ' + why}",
+         f"- Repeated experiments with the same result every time: {consistent} of {len(repeated)}", "",
+         "| Model | Canary | Strategy | " + " | ".join(f"`{r[4:19]}`" for r in order) + " | Change |",
+         "|---|---|---|" + "---|" * len(order) + "---|"]
+    rows = []
+    for (m, cn, st), pts in sorted(series.items()):
+        cells = {i: p for i, _, p in pts}
+        labels = [(result_label(cells[i]).split(":")[0] if i in cells else "—") for i in range(len(order))]
+        seen = [result_rank(cells[i]) for i in sorted(cells)]
+        change = "same" if len(set(seen)) == 1 else ("stronger" if seen[-1] > seen[0] else "weaker" if seen[-1] < seen[0] else "varied")
+        L.append(f"| `{m}` | `{cn}` | {st} | " + " | ".join(labels) + f" | {change} |")
+        rows.append({"model": m, "canary": cn, "strategy": st, "change": change,
+                     "by_run": {order[i]: {"result": cells[i]["result"], "level": cells[i]["level"]} for i in sorted(cells)}})
+    exposure = exposure_summary(recs)
+    L += [""] + exposure_lines(exposure)
+    out = folder / "reports" / f"compare-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
+    if getattr(args, "report", None):
+        out = Path(args.report)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(L + [""]), encoding="utf-8")
+    out.with_suffix(".json").write_text(json.dumps({"trapr_report": "modelscope-compare", "version": 1,
+                                                    "runs": order, "log_intact": ok, "repeated": len(repeated),
+                                                    "consistent": consistent, "rows": rows,
+                                                    "exposure": exposure}, indent=2) + "\n")
+    print("\n".join(L))
     print(f"\n📝 Report: {out}")
 
 
@@ -2727,12 +4936,42 @@ def main():
     p.add_argument("--no-markers", action="store_true")
     p.add_argument("--no-spdx", action="store_true")
     p.add_argument("--no-timestamp", action="store_true", help="don't submit the commitment to OpenTimestamps")
+    p.add_argument("--split-key", action="store_true",
+                   help="keep the signing key in <name>.trapr-key, apart from the vault (hunting needs only the vault)")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true")
+
+    p = sub.add_parser("doctor", help="check the setup: vault, gate, required check, vaults repo, last runs (reads only)")
+    p.set_defaults(fn=cmd_doctor)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--vaults-repo", help="owner/name of the private vaults repo (default: the vault folder's git remote)")
+    p.add_argument("--branch", default="main", help="guarded branch to check (default: main)")
+    p.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
+
+    p = sub.add_parser("triage", help="record what a suspect repo is (credited, allowed, dismissed, known), or list the ledger")
+    p.set_defaults(fn=cmd_triage)
+    p.add_argument("repo", nargs="?", help="owner/repo")
+    p.add_argument("state", nargs="?", choices=LEDGER_STATES)
+    p.add_argument("--ledger", default="trapr-findings.json")
+    p.add_argument("--project", help="vault name, when the repo is new to the ledger or in several projects")
+    p.add_argument("--note")
+    p.add_argument("--from-issues", metavar="JSON", help="take decisions from `gh issue list --state all --json title,labels,state`")
+
+    p = sub.add_parser("alerts", help="turn hunt summaries into one issue body per new suspect repo (for workflows)")
+    p.set_defaults(fn=cmd_alerts)
+    p.add_argument("summaries", nargs="+")
+    p.add_argument("--out", default="trapr-reports/issues")
+
+    p = sub.add_parser("split-vault", help="move the signing key out of a vault into <name>.trapr-key")
+    p.set_defaults(fn=cmd_split_vault)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--key-out", help="where to write the key (default: beside the vault)")
     p.add_argument("--force", action="store_true")
 
     p = sub.add_parser("refresh", help="re-fingerprint after code changes (same key)")
     p.set_defaults(fn=cmd_refresh)
     p.add_argument("--vault", required=True)
+    p.add_argument("--key", help="path to the signing key file, for a vault that keeps it apart (or set TRAPR_KEY / TRAPR_KEY_FILE)")
     p.add_argument("--repo-dir", default=".")
     p.add_argument("--no-markers", action="store_true", help="don't mark new files")
     p.add_argument("--include-dir", action="append", metavar="PATH", help="also protect this hidden folder (saved in the vault)")
@@ -2740,6 +4979,7 @@ def main():
     p = sub.add_parser("mark", help="mark another branch with the same key (vault entries are only added, never changed)")
     p.set_defaults(fn=cmd_mark)
     p.add_argument("--vault", required=True)
+    p.add_argument("--key", help="path to the signing key file, for a vault that keeps it apart (or set TRAPR_KEY / TRAPR_KEY_FILE)")
     p.add_argument("--repo-dir", default=".")
     p.add_argument("--license", help="SPDX license id (default: the one used at protect)")
     p.add_argument("--owner", help="copyright holder for SPDX headers")
@@ -2755,12 +4995,23 @@ def main():
     p.add_argument("--branch", action="append", help="branches to guard (repeatable; default: main)")
     p.add_argument("--vaults-repo", required=True, help="owner/name of your PRIVATE vaults repo")
     p.add_argument("--include-dir", action="append", metavar="PATH", help="hidden folders the sync also marks")
+    p.add_argument("--inline", action="store_true", help="self-contained workflow instead of TrapR's pinned gate action")
+    p.add_argument("--action-ref", help=f"gate action to call (default: {GATE_ACTION_REF.format(version=VERSION)})")
+
+    p = sub.add_parser("gate-check", help="list tracked source files without a build reference (what the gate checks)")
+    p.set_defaults(fn=cmd_gate_check)
+    p.add_argument("--vault", help="vault (or pass --ptag: the check needs no secret)")
+    p.add_argument("--ptag", help="the project tag in every marker")
+    p.add_argument("--repo-dir", default=".")
+    p.add_argument("--include-dir", action="append", metavar="PATH", help="hidden folders that are marked too (repeatable or comma-separated)")
+    p.add_argument("--strict", action="store_true", help="exit 1 when any file is unmarked")
 
     p = sub.add_parser("verify", help="check a file, folder, git URL, or GitHub file URL")
     p.set_defaults(fn=cmd_verify)
     p.add_argument("--vault", required=True)
     p.add_argument("target")
-    p.add_argument("--min-score", type=float, default=0.35)
+    p.add_argument("--policy", help="policy file (default: trapr.toml or trapr.json beside the vault)")
+    p.add_argument("--min-score", type=float, help="lowest structural score reported (default 0.35, or the policy's)")
     p.add_argument("--report")
 
     p = sub.add_parser("mcp", help="serve verify, similarity and quick hunts to AI agents over MCP (stdio)")
@@ -2782,31 +5033,66 @@ def main():
     p = sub.add_parser("hunt", help="search GitHub code, forks, PyPI and npm, and verify every hit")
     p.set_defaults(fn=cmd_hunt)
     p.add_argument("--vault", required=True)
-    p.add_argument("--sources", default=",".join(HUNT_SOURCES),
-                   help="where to look, comma-separated: code,forks,pypi,npm (default: all)")
+    p.add_argument("--sources", help="where to look, comma-separated: code,forks,pypi,npm,crates or a plugin's "
+                   "(default: the policy's sources, else code,forks,pypi,npm)")
+    p.add_argument("--source-plugin", action="append", metavar="FILE",
+                   help="Python file that adds a source with trapr.register_source (repeatable)")
+    p.add_argument("--policy", help="policy file (default: trapr.toml or trapr.json beside the vault)")
     p.add_argument("--max-queries", type=int, default=40)
     p.add_argument("--max-forks", type=int, default=300)
     p.add_argument("--max-packages", type=int, default=15, help="per registry")
     p.add_argument("--max-files", type=int, default=200)
+    p.add_argument("--ledger", help="findings ledger (JSON): record each suspect repo and report only new ones")
+    p.add_argument("--summary", help="also write a JSON summary of this hunt (counts, repos, what's new)")
+    p.add_argument("--graph", help="also write a provenance graph (PATH.json, PATH.md with Mermaid, PATH.dot)")
+    p.add_argument("--expand-repos", type=int, default=10, help="suspect repos whose other files are scanned too")
+    p.add_argument("--expand-files", type=int, default=EXPAND_FILES, help="files scanned per expanded repo")
     p.add_argument("--pause", type=float, default=7.0, help="seconds between searches (rate limit)")
-    p.add_argument("--min-score", type=float, default=0.35)
+    p.add_argument("--min-score", type=float, help="lowest structural score reported (default 0.35, or the policy's)")
     p.add_argument("--report")
+
+    p = sub.add_parser("graph", help="provenance graph: where your code went (repos, forks, packages, AI models)")
+    p.set_defaults(fn=cmd_graph)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--summary", action="append", help="hunt summary JSON (repeatable; default: <name>*summary*.json "
+                                                       "next to the vault)")
+    p.add_argument("--ledger", help="findings ledger, for first-seen dates and your triage decisions")
+    p.add_argument("--out", help="output path without extension (default: <name>-provenance next to the vault)")
+
+    p = sub.add_parser("exposure", help="AI exposure history: every ModelScope run per model, with trends and reruns")
+    p.set_defaults(fn=cmd_exposure)
+    p.add_argument("--vault", required=True)
+    p.add_argument("--report", help="Markdown report path (JSON goes next to it)")
 
     p = sub.add_parser("timestamp", help="anchor a secret-free commitment of the vault in Bitcoin (OpenTimestamps)")
     p.set_defaults(fn=cmd_timestamp)
     p.add_argument("--vault", required=True)
     p.add_argument("--swh", action="store_true", help="also ask Software Heritage to archive the public repo now")
 
-    p = sub.add_parser("probe-models", help="ask AI models to finish your canaries; a match means they saw your code")
+    p = sub.add_parser("probe-models", help="ModelScope: test whether AI models can reproduce your canaries")
     p.set_defaults(fn=cmd_probe_models)
     p.add_argument("--vault", required=True)
-    p.add_argument("--provider", choices=["ollama", "openai", "anthropic"], default="ollama",
-                   help="ollama (local), openai (any OpenAI-compatible API: OpenAI, OpenRouter, LM Studio, vLLM, Groq…), anthropic")
-    p.add_argument("--model", action="append", help="model name (repeatable; default for ollama: every installed model)")
-    p.add_argument("--base-url", help="API base URL (ollama: http://localhost:11434, openai: https://api.openai.com/v1)")
-    p.add_argument("--api-key", help="API key (default: OPENAI_API_KEY or ANTHROPIC_API_KEY)")
-    p.add_argument("--samples", type=int, default=3, help="attempts per canary (first at temperature 0)")
-    p.add_argument("--report")
+    p.add_argument("--provider", default="ollama",
+                   help="ollama, vllm, lmstudio (local), openai (any OpenAI-compatible API), anthropic, or one a "
+                        "--provider-plugin adds (default: ollama)")
+    p.add_argument("--provider-plugin", action="append", metavar="FILE",
+                   help="a Python file that calls trapr.register_provider() (repeatable)")
+    p.add_argument("--model", action="append", help="model name (repeatable; default: every model the server lists)")
+    p.add_argument("--base-url", help="API base URL (default: the provider's own)")
+    p.add_argument("--api-key", help="API key (default: OPENAI_API_KEY or ANTHROPIC_API_KEY). Never stored.")
+    p.add_argument("--strategy", action="append", choices=[*STRATEGIES, "all"],
+                   help="signature (default), description, context, cross-language, progressive, or all (repeatable)")
+    p.add_argument("--canary", action="append", help="only probe this canary (repeatable)")
+    p.add_argument("--samples", type=int, default=2, help="attempts per prompt, the first at temperature 0 (default 2)")
+    p.add_argument("--max-tokens", type=int, default=1024)
+    p.add_argument("--allow-cloud", action="store_true",
+                   help="allow prompts to go to an endpoint outside this machine and your private network")
+    p.add_argument("--no-raw", action="store_true", help="don't keep raw model replies (only their hashes)")
+    p.add_argument("--no-controls", action="store_true", help="skip the positive control (faster, less trustworthy)")
+    p.add_argument("--compare", action="store_true", help="show results across past runs instead of probing")
+    p.add_argument("--rerun", metavar="RUN_ID", help="repeat a past run with the same settings and templates")
+    p.add_argument("--check-log", action="store_true", help="verify the experiment log's hash chain")
+    p.add_argument("--report", help="Markdown report path (JSON goes next to it)")
 
     args = ap.parse_args()
     args.fn(args)

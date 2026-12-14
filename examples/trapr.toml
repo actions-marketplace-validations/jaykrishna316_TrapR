@@ -1,0 +1,29 @@
+# trapr.toml: an optional policy for one project. Put it beside the vault (or pass --policy PATH).
+# Every key is optional. Python 3.10 has no TOML reader: write the same keys as trapr.json there.
+
+[hunt]
+# Where `trapr hunt` looks when --sources isn't given. Built-in: code, forks, pypi, npm, crates.
+sources = ["code", "forks", "pypi", "npm"]
+# Your own source files: Python files that call trapr.register_source(name, fn). Paths are relative to this file.
+plugins = []
+# Accounts whose repos are yours or trusted (your org, your other accounts): their findings are left out.
+exclude_owners = []
+# Repos that use your code with permission (dependents, partners): left out too.
+allow_repos = []
+# Paths inside suspect repos to ignore (shell patterns): generated, vendored or test-fixture folders.
+skip_paths = ["*.min.js", "third_party/*"]
+
+[thresholds]
+# The calibrated defaults are shown. Lower values report more and risk false positives; tests/benchmark.py
+# measures the trade-off on real code.
+moderate = 0.35      # whole-file structural score that is reported at all
+strong = 0.6         # ... and that is strong on its own
+min_shared = 10      # shared fingerprints a structural match needs
+unit_strong = 40     # fingerprints across copied functions of one file that make it strong
+repo_spread = 5      # your files matched in one repo that make the whole repo a strong suspect
+
+[stoplist]
+# Folders of other people's code in your language and framework. Fingerprints of yours that also appear there
+# are common code, not evidence, and are ignored. Paths are relative to this file.
+dirs = []
+max_files = 5000

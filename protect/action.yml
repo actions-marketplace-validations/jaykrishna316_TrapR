@@ -1,0 +1,132 @@
+name: "TrapR protect"
+description: "Protect a repository with TrapR from your private vaults repo. The key is made and kept in your own account."
+author: "Jayakrishna Ichapurapu"
+branding:
+  icon: "shield"
+  color: "orange"
+
+# Use it from a workflow in your PRIVATE vaults repo (see examples/vaults-repo/.github/workflows/trapr-protect.yml):
+#
+#   - uses: actions/checkout@v7
+#   - uses: jaykrishna316/TrapR/protect@v2.0.0
+#     with:
+#       repo: you/your-project
+#       license: MIT
+#       copyright-owner: "Your Name"
+#       push-token: ${{ secrets.TRAPR_PUSH_TOKEN }}
+#
+# The workflow needs `permissions: contents: write`, so the action can commit the vault to the vaults repo.
+
+inputs:
+  repo:
+    description: "owner/name of the repository to protect."
+    required: true
+  push-token:
+    description: "Fine-grained token limited to that repository, with Contents and Pull requests set to Read and write."
+    required: true
+  license:
+    description: "SPDX license id for the headers, e.g. MIT. Leave empty for no license header."
+    default: ""
+  copyright-owner:
+    description: "Copyright holder for the SPDX headers, e.g. \"Jane Doe\"."
+    default: ""
+  no-spdx:
+    description: "Set to true for markers only, with no SPDX headers."
+    default: "false"
+  branch:
+    description: "Branch to protect. Default: the repository's default branch."
+    default: ""
+  name:
+    description: "Project name used for the vault file. Default: the repository's name."
+    default: ""
+  vault-dir:
+    description: "Folder in this vaults repo that holds vaults (the hunt action reads vaults/*.trapr-vault.md)."
+    default: "vaults"
+  canaries:
+    description: "How many behavioral canaries to plant, 0 to 4."
+    default: "3"
+  timestamp:
+    description: "Anchor a secret-free commitment in Bitcoin with OpenTimestamps (sends only a hash to that service)."
+    default: "true"
+  pr-branch:
+    description: "Branch name for the pull request in the protected repository."
+    default: "trapr/protect"
+  python-version:
+    description: "Python version to use."
+    default: "3.12"
+
+outputs:
+  vault:
+    description: "Path of the new vault inside this vaults repo."
+    value: ${{ steps.protect.outputs.vault }}
+  pull-request:
+    description: "URL of the pull request opened on the protected repository."
+    value: ${{ steps.protect.outputs.pull-request }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Refuse to run in a public repository
+      shell: bash
+      env:
+        VISIBILITY: ${{ github.event.repository.visibility }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [ "$VISIBILITY" = "public" ]; then
+          echo "::error::TrapR vaults hold secret keys. Run this action only in a PRIVATE repository."; exit 1
+        fi
+        private=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private 2>/dev/null || echo unknown)
+        if [ "$private" != "true" ]; then
+          echo "::error::Could not confirm that $GITHUB_REPOSITORY is private (got: $private). Nothing was done."; exit 1
+        fi
+        if [ ! -d "$GITHUB_WORKSPACE/.git" ]; then
+          echo "::error::Check out this vaults repo first: add actions/checkout before this step."; exit 1
+        fi
+
+    - name: Hide the push token from logs
+      shell: bash
+      env:
+        T: ${{ inputs.push-token }}
+      run: '[ -n "$T" ] && echo "::add-mask::$T" || { echo "::error::push-token is empty. Add the TRAPR_PUSH_TOKEN secret."; exit 1; }'
+
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install optional AST support
+      shell: bash
+      run: pip install --quiet "tree-sitter==0.27.0" "tree-sitter-language-pack==1.29.0" || true   # exact versions: this job can read your vaults
+
+    - name: Protect
+      id: protect
+      shell: bash
+      env:
+        TRAPR_TOOL: ${{ github.action_path }}/../trapr.py
+        TRAPR_REPO: ${{ inputs.repo }}
+        TRAPR_PUSH_TOKEN: ${{ inputs.push-token }}
+        TRAPR_LICENSE: ${{ inputs.license }}
+        TRAPR_OWNER: ${{ inputs.copyright-owner }}
+        TRAPR_NO_SPDX: ${{ inputs.no-spdx }}
+        TRAPR_BRANCH: ${{ inputs.branch }}
+        TRAPR_NAME: ${{ inputs.name }}
+        TRAPR_VAULT_DIR: ${{ inputs.vault-dir }}
+        TRAPR_CANARIES: ${{ inputs.canaries }}
+        TRAPR_TIMESTAMP: ${{ inputs.timestamp }}
+        TRAPR_PR_BRANCH: ${{ inputs.pr-branch }}
+      run: python3 "${{ github.action_path }}/trapr_protect.py"
+
+    - name: Summary
+      if: ${{ always() && steps.protect.outputs.vault != '' }}
+      shell: bash
+      env:
+        VAULT: ${{ steps.protect.outputs.vault }}
+        PR: ${{ steps.protect.outputs.pull-request }}
+        REPO: ${{ inputs.repo }}
+      run: |
+        {
+          echo "## trapr protect"
+          echo "- Protected: **$REPO** (review and merge the pull request)"
+          echo "- Pull request: $PR"
+          echo "- Vault: \`$VAULT\` in this private repo. Never copy it anywhere public."
+          echo "- Next: wire each canary into real code, and add the weekly hunt if you haven't."
+        } >> "$GITHUB_STEP_SUMMARY"

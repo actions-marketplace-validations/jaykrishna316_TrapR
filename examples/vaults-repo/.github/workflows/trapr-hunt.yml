@@ -6,11 +6,14 @@
 #   │   └── braxis.trapr-vault.md
 #   └── .github/workflows/trapr-hunt.yml   ← this file
 #
-# Secret needed: TRAPR_SEARCH_TOKEN, a fine-grained personal access token
-# (public repositories, read-only is enough). Code search requires a user token.
+# Secret needed: TRAPR_TOKEN, the same fine-grained personal access token the sync uses (any fine-grained
+# token can read public repositories, which is all code search needs; it requires a user token).
+# TRAPR_SEARCH_TOKEN, the older name, still works.
 # Every *.trapr-vault.md you add to vaults/ is hunted automatically, with one report per project.
-# After each run TrapR comments on a "TrapR weekly hunt" issue in this repo (all clear or not), and
-# opens a separate issue when it finds evidence. GitHub emails both to anyone watching the repo.
+# Each suspect repository gets one issue of its own, the first time it's found. Label it trapr:credited,
+# trapr:allowed or trapr:dismissed (or close it) and it won't be raised again unless the evidence grows;
+# the decisions are kept in trapr-findings.json in this repo. After each run TrapR also comments on a
+# "TrapR weekly hunt" issue with what's new. GitHub emails both to anyone watching the repo.
 # No token is ever written to logs, reports or issues; the repo's own GITHUB_TOKEN posts the issues.
 
 name: trapr hunt
@@ -20,7 +23,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # to commit the findings ledger
   issues: write
 
 jobs:
@@ -29,8 +32,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: jaykrishna316/TrapR@v0.7.0
+      - uses: jaykrishna316/TrapR@v2.0.0
         with:
           vaults: "vaults/*.trapr-vault.md"
-          search-token: ${{ secrets.TRAPR_SEARCH_TOKEN }}
+          search-token: ${{ secrets.TRAPR_TOKEN || secrets.TRAPR_SEARCH_TOKEN }}
+          # ledger: "trapr-findings.json"         # default; "" for no ledger (an issue for every finding)
           # report-issue: "TrapR weekly hunt"   # default; set to "" for no weekly email

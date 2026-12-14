@@ -1,6 +1,7 @@
 # Never commit vaults: they hold your secret key
 *.trapr-vault.md
 *.trapr-vault.md.bak
+*.trapr-key
 *.trapr-commitment.json
 *.trapr-commitment.json.ots
 *-models-*.md

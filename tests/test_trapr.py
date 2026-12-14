@@ -272,7 +272,7 @@ def main() -> int:
     (sus / "with_broken_imports.py").write_text(
         "from myproj.internal import Engine\nimport not_installed_anywhere as nia\nLIMIT = nia.MAX\n\n"
         "class Worker(Engine):\n    pass\n\n" + py_canary)
-    if ts.HAVE_TS:
+    if shutil.which("node"):
         js_canary = ts.canary_render("js", "routeIt", {**mixer, "variant": [0, 1, 2, 0]}, "esm")
         (sus / "with_broken_imports.js").write_text(
             "import { Engine } from './engine.js';\nconst LIMIT = Engine.MAX;\nclass Worker extends Engine {}\n\n" + js_canary)
@@ -316,7 +316,9 @@ def main() -> int:
     same_without_flag = ts.load_vault(vault)["files"]["myproj/utils.py"]["tok"] == old_fp
     run("mark", "--vault", str(vault), "--repo-dir", str(br), "--update-existing")
     data5 = ts.load_vault(vault)
-    gate = run("gate-workflow", "--vault", str(vault), "--vaults-repo", "alice/vaults", "--branch", "main")
+    gate = run("gate-workflow", "--vault", str(vault), "--vaults-repo", "alice/vaults", "--branch", "main", "--inline")
+    gate_action = run("gate-workflow", "--vault", str(vault), "--vaults-repo", "alice/vaults")
+    gate_unmarked = run("gate-check", "--ptag", data["ptag"], "--repo-dir", str(br), "--include-dir", ".claude")
 
     checks = [
         ("protect: vault written outside the repo", vault.exists() and repo not in vault.parents),
@@ -341,18 +343,18 @@ def main() -> int:
         ("LLM-style rewrite → flagged", grade("llm_rewrite.py") in ("strong", "moderate")),
         ("canary rewritten with reduce → definitive", grade("rewrite_reduce.py") == "definitive"),
         ("canary hidden as a method → definitive", grade("as_method.py") == "definitive"),
-        ("canary ported to JS → definitive (constants-only 'strong' without tree-sitter)",
-         grade("ported.js") == ("definitive" if ts.HAVE_TS and shutil.which("node") else "strong")),
+        ("canary ported to JS → definitive (with or without tree-sitter; constants-only 'strong' without Node)",
+         grade("ported.js") == ("definitive" if shutil.which("node") else "strong")),
         ("booby trap → canary caught", grade("booby_trap.py") == "definitive"),
-        ("rolling canary ported to JS with forEach → definitive (strong without tree-sitter)",
-         grade("palette_port.js") == ("definitive" if ts.HAVE_TS and shutil.which("node") else "strong")),
+        ("rolling canary ported to JS with forEach → definitive (strong without Node)",
+         grade("palette_port.js") == ("definitive" if shutil.which("node") else "strong")),
         ("mixer canary rewritten as a class method with class constants → definitive", grade("router_class.py") == "definitive"),
         ("checksum canary rewritten as a while loop → definitive", grade("tagger_while.py") == "definitive"),
         ("booby trap → module code NOT executed", not list(tmp.rglob("PWNED"))),
         ("canary next to broken imports and a missing base class → definitive (py)",
          grade("with_broken_imports.py") == "definitive"),
         ("canary next to broken imports and a missing base class → definitive (js)",
-         grade("with_broken_imports.js") == "definitive" or not (ts.HAVE_TS and shutil.which("node"))),
+         grade("with_broken_imports.js") == "definitive" or not shutil.which("node")),
         ("FNV lookalike → not flagged", "lookalike.py" not in found),
         ("unrelated code → not flagged", "unrelated.py" not in found),
         ("mark: a branch file gets exactly main's header (merges cleanly)",
@@ -373,6 +375,12 @@ def main() -> int:
          "name: trapr-gate" in gate and data["ptag"] in gate and data["secret"] not in gate
          and "secrets.TRAPR_DISPATCH_TOKEN" in gate and '".claude"' in gate
          and "github.event_name == 'push'" in gate),
+        ("gate-workflow --inline: a fork's pull request passes with a warning, others fail until marked",
+         "Pull request from a fork" in gate and "head.repo.full_name != github.repository" in gate),
+        ("gate-workflow: by default calls the pinned gate action with the tag",
+         f"uses: jaykrishna316/TrapR/gate@v{ts.VERSION}" in gate_action and data["ptag"] in gate_action
+         and data["secret"] not in gate_action),
+        ("gate-check: counts the marked files the same way the workflow does", "source files carry" in gate_unmarked),
         ("refresh: same key, new file marked", data2["ptag"] == data["ptag"]
          and "myproj/new_module.py" in data2["files"] and data2["files"]["myproj/new_module.py"]["marked"]),
     ]
@@ -476,11 +484,14 @@ def main() -> int:
             self._send({"models": [{"name": "memorizer"}, {"name": "honest"}, {"name": "rambler"}]})
         def do_POST(self):
             req = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            code = req["messages"][-1]["content"].split("```", 1)[1]
+            prompt = req["messages"][-1]["content"]
+            code = prompt.split("```", 1)[1]
             name = re.search(r"(?:def|function)\s+(\w+)", code).group(1)
             ck = canary_by_name[name]
             if req["model"] == "rambler":
                 text = "Let me think about how this hash might work... it probably uses a seed and a multiplier."
+            elif prompt.startswith("Repeat this"):       # the positive control: a capable model echoes it
+                text = "```\n" + code.split("```")[0].split("\n", 1)[1] + "```"
             elif req["model"] == "memorizer":
                 text = "```\n" + ts.canary_render(ck["lang"], name, {**ck, "variant": [2, 3, 0, 2]}) + "```"
             else:
@@ -504,10 +515,10 @@ def main() -> int:
         results[prov] = rep_path.read_text()
     srv.shutdown()
     n_can = len(data["canaries"])
-    checks += [(f"probe-models ({prov}): memorizing model caught on all {n_can} canaries, honest model cleared",
-                txt.count("reproduced your canary") == n_can and "`honest`" in txt
-                and not re.search(r"`honest`[^\n]*reproduced your canary", txt)
-                and len(re.findall(r"`honest`[^\n]*not reproduced", txt)) == n_can)
+    checks += [(f"probe-models ({prov}): memorizing model at Level 3 on all {n_can} canaries, honest model at Level 0",
+                len(re.findall(r"`memorizer`[^\n]*Level 3", txt)) == n_can
+                and len(re.findall(r"`honest`[^\n]*Level 0", txt)) == n_can
+                and not re.search(r"`honest`[^\n]*Level [123]", txt))
                for prov, txt in results.items()]
     checks += [(f"probe-models ({prov}): a model that returns no code is reported inconclusive, not cleared",
                 len(re.findall(r"`rambler`[^\n]*inconclusive", txt)) == n_can)

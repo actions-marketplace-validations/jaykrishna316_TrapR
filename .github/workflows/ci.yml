@@ -29,6 +29,15 @@ jobs:
           python tests/test_constants.py
           python tests/test_units.py
           python tests/test_mcp.py
+          python tests/test_canary_forms.py
+          python tests/test_grades.py
+          python tests/test_hunt.py
+          python tests/test_workflow.py
+          python tests/test_policy.py
+          python tests/test_sandbox.py
+          python tests/test_modelscope.py
+          python tests/test_provenance.py
+          python tests/test_protect.py
           python tests/benchmark.py --check
       - name: Package installs and runs
         run: |
