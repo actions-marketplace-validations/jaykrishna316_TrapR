@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# build-id: 8113f5bb-2c6874eb
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Jayakrishna Ichapurapu
 """Protect one repository with TrapR from your PRIVATE vaults repo (the TrapR protect action).

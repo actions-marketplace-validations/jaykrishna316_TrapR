@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# build-id: 8113f5bb-391d6b5e
 # SPDX-License-Identifier: MIT
 """
 ModelScope tests: probe-models against a fake model server whose models behave in known ways, then check levels,

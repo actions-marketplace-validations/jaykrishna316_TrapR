@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jayakrishna Ichapurapu
+# build-id: 8113f5bb-ca42e34d
 """The Python harness runs untrusted code: suspect repo files in verify and hunt, and AI model replies in
 probe-models. These checks try to escape it and make sure ordinary hash code still runs."""
 import os
