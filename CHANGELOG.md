@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-14)
 
 ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenance graph and AI exposure history.
 
