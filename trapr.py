@@ -54,7 +54,7 @@ import warnings
 from collections import Counter
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 try:
     from tree_sitter_language_pack import get_parser as _ts_parser
@@ -193,7 +193,159 @@ def read(p: Path) -> str:
 
 
 # ============================================================================ token layer
+_JS_EXT = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"}
+_RX_AFTER = set("(,=:[!&|?{};+-*%<>~^")
+_RX_WORDS = {"return", "typeof", "case", "in", "of", "yield", "await", "void", "delete", "new", "throw", "else", "do"}
+_RS_CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'")
+_RS_RAW = re.compile(r'b?r(#*)"')
+_RS_RAW_AT = re.compile(r'(?<![\w])b?r#*"')
+_PLAIN = re.compile(r"[^/\"'`{}]*")
+_TAIL_WORD = re.compile(r"[\w$]+$")
+
+
+def _quoted_end(text: str, i: int, q: str, multiline: bool) -> int:
+    """Index just past the string that opens at i with quote q; escapes skip a character."""
+    if text.startswith(q * 3, i) and q != "`":                # Kotlin, Swift, Scala, Dart: """text"""
+        j = text.find(q * 3, i + 3)
+        return len(text) if j < 0 else j + 3
+    j, n = i + 1, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == q:
+            return j + 1
+        if c == "\n" and not multiline:
+            return j                                          # unterminated: the string stops at the line end
+        j += 1
+    return n
+
+
+def _template_end(text: str, j: int) -> tuple[int, bool]:
+    """From inside a JS template literal at j: index past its closing backtick, or past a `${` (and True)."""
+    n = len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "`":
+            return j + 1, False
+        if c == "$" and text.startswith("{", j + 1):
+            return j + 2, True
+        j += 1
+    return n, False
+
+
+def _regex_end(text: str, i: int) -> int:
+    """Index past a JS regex literal opening at i, or -1 if the `/` is division (no close on this line)."""
+    j, n, cls = i + 1, len(text), False
+    while j < n:
+        c = text[j]
+        if c == "\n":
+            return -1
+        if c == "\\":
+            j += 2
+            continue
+        if c == "[":
+            cls = True
+        elif c == "]":
+            cls = False
+        elif c == "/" and not cls:
+            j += 1
+            while j < n and text[j].isalpha():
+                j += 1
+            return j
+        j += 1
+    return -1
+
+
+def _xs(piece: str) -> str:
+    return re.sub(r"[^\n]", "x", piece)
+
+
+def _strip_slash_comments(text: str, ext: str, mask: bool = False) -> str:
+    """Comments out of a //-language file, read the way its compiler reads it: a `//` inside a string, a
+    template literal or a regex (`http://`, /^https?:\\/\\//) is text, and a quote inside a comment opens
+    nothing. Reading line by line cut those lines short and left braces unbalanced for the rest of the file.
+    With mask, every string, template and regex comes back as x's of the same length, for counting braces."""
+    js, rs = ext in _JS_EXT, ext == ".rs"
+    out, i, n = [], 0, len(text)
+    resume, depth, prev, word = [], 0, "", ""
+    while i < n:
+        c = text[i]
+        if c == "/" and text.startswith("/", i + 1):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c == "/" and text.startswith("*", i + 1):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(" " + "\n" * text.count("\n", i, j))
+            i = j
+            continue
+        if js and c == "/" and (prev in _RX_AFTER or prev == "" or word in _RX_WORDS):
+            j = _regex_end(text, i)
+            if j > 0:
+                out.append(_xs(text[i:j]) if mask else text[i:j])
+                i, prev, word = j, "x", ""
+                continue
+        if rs and c in "rb" and (m := _RS_RAW.match(text, i)) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            close = '"' + m.group(1)
+            j = text.find(close, m.end())
+            j = n if j < 0 else j + len(close)
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "x", ""
+            continue
+        if c == "'" and rs:
+            m = _RS_CHAR.match(text, i)
+            j = m.end() if m else i + 1                       # no closing quote: a lifetime, `'a`
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "x", ""
+            continue
+        if c in "\"'" or (c == "`" and ext == ".go"):
+            j = _quoted_end(text, i, c, multiline=c == "`" or rs)
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "x", ""
+            continue
+        if (c == "`" and js) or (c == "}" and resume and depth == resume[-1]):
+            if c == "}":
+                resume.pop()
+            j, opened = _template_end(text, i + 1)
+            if opened:
+                resume.append(depth)
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "{" if opened else "x", ""
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        # plain code up to the next character that can open or close something, in one step
+        m = _PLAIN.match(text, i + 1)
+        j = m.end() if m and not rs else i + 1
+        if rs and m:                                          # stop before a raw string's r or br
+            k = _RS_RAW_AT.search(text, i + 1, m.end() + 1)
+            j = k.start() if k else m.end()
+        chunk = text[i:j]
+        out.append(chunk)
+        tail = chunk.rstrip()
+        if tail:
+            last = tail[-1]
+            if last.isalnum() or last in "_$":
+                w = _TAIL_WORD.search(tail).group()
+                word = word + w if len(w) == len(tail) and prev and (prev.isalnum() or prev in "_$") else w
+            else:
+                word = ""
+            prev = last
+        i = j
+    return "".join(out)
+
+
 def strip_comments(text: str, ext: str) -> str:
+    if COMMENT.get(ext) == "//":
+        return _strip_slash_comments(text, ext)
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     if ext == ".py":
         text = re.sub(r'("""|\'\'\')(?:.|\n)*?\1', " ", text)
@@ -207,9 +359,37 @@ def strip_comments(text: str, ext: str) -> str:
     return "\n".join(out)
 
 
+_LIT = r"""(?:-?\d[\w.]*|"[^"\n]*"|'[^'\n]*'|true|false|True|False|None|nil|null|undefined)"""
+_NOOP_LINE = re.compile(rf"""\s*(?:;|pass|void\s*\(?\s*{_LIT}\s*\)?|\(\s*void\s*\)\s*{_LIT}|{_LIT}|assert!?\s*\(?\s*(?:true|True)\s*\)?
+    |(?:let\s+|var\s+)?_\s*(?::\s*\w+\s*)?:?=\s*{_LIT}|debug_assert!\s*\(\s*true\s*\))\s*;?\s*""", re.X)
+_DEAD_DECL = re.compile(rf"""[ \t]+(?!export\b|pub\b|public\b)(?:(?:let|var|const|final|static|auto|mut|my|local|[A-Za-z_][\w<>\[\]]*\*?)\s+)*
+    ([A-Za-z_]\w*)\s*(?::\s*[\w<>\[\]]+\s*)?:?=\s*{_LIT}\s*;?\s*""", re.X)
+
+
+def strip_noops(text: str) -> str:
+    """Blank out statements that do nothing, so padding a copy with them doesn't break its fingerprints: empty
+    statements, bare literals, `pass`, `void 0`, `(void)0`, `assert true`, a literal assigned to `_`, and a local
+    (an indented line) set to a literal and never used again (named once in the whole file). Line count is kept."""
+    lines = text.split("\n")
+    counts = None
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if _NOOP_LINE.fullmatch(line):
+            lines[i] = ""
+            continue
+        m = _DEAD_DECL.fullmatch(line)
+        if m:
+            if counts is None:
+                counts = Counter(re.findall(r"[A-Za-z_]\w*", text))
+            if counts[m.group(1)] == 1:
+                lines[i] = ""
+    return "\n".join(lines)
+
+
 def normalize(text: str, ext: str) -> list[str]:
     toks = []
-    for t in TOKEN_RE.findall(strip_comments(text, ext)):
+    for t in TOKEN_RE.findall(strip_noops(strip_comments(text, ext))):
         if t[0] in "\"'`":
             toks.append("S")
         elif t[0].isdigit():
@@ -221,12 +401,16 @@ def normalize(text: str, ext: str) -> list[str]:
     return toks
 
 
+def kgram_hashes(tokens: list[str], k: int = 12) -> list[int]:
+    return [int.from_bytes(hashlib.blake2b(" ".join(tokens[i:i + k]).encode(), digest_size=6).digest(), "big")
+            for i in range(len(tokens) - k + 1)]
+
+
 def winnow(tokens: list[str], k: int = 12, w: int = 6) -> set[int]:
     """Winnowing (Schleimer, Wilkerson & Aiken 2003; the algorithm behind MOSS)."""
     if len(tokens) < k:
         return set()
-    hs = [int.from_bytes(hashlib.blake2b(" ".join(tokens[i:i + k]).encode(), digest_size=6).digest(), "big")
-          for i in range(len(tokens) - k + 1)]
+    hs = kgram_hashes(tokens, k)
     if len(hs) <= w:
         return {min(hs)}
     return {min(hs[i:i + w]) for i in range(len(hs) - w + 1)}
@@ -284,10 +468,18 @@ PY_CANON = {"For": "LOOP", "While": "LOOP", "AsyncFor": "LOOP", "If": "COND", "I
 PY_SKIP = {"Module", "Expr", "Load", "Store", "Del", "arg", "keyword", "alias"}
 
 
+def _py_noop(n) -> bool:
+    """`pass`, a bare constant, `assert True`, `_ = <constant>`: statements that do nothing (see strip_noops)."""
+    return (isinstance(n, pyast.Pass) or isinstance(n, pyast.Expr) and isinstance(n.value, pyast.Constant)
+            or isinstance(n, pyast.Assert) and isinstance(n.test, pyast.Constant) and n.test.value is True
+            or isinstance(n, pyast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], pyast.Name)
+            and n.targets[0].id == "_" and isinstance(n.value, pyast.Constant))
+
+
 def ast_tokens(text: str, ext: str) -> list[str]:
     try:
         if HAVE_TS and ext in TS_LANG:
-            tree = _ts_parser(TS_LANG[ext]).parse(text.encode())
+            tree = _ts_parser(TS_LANG[ext]).parse((text if ext == ".py" else strip_noops(text)).encode())
             out, stack = [], [tree.root_node]
             while stack:
                 n = stack.pop()
@@ -307,7 +499,7 @@ def ast_tokens(text: str, ext: str) -> list[str]:
 
             def walk(n):
                 name = type(n).__name__
-                if isinstance(n, (pyast.operator, pyast.cmpop, pyast.boolop, pyast.unaryop)):
+                if isinstance(n, (pyast.operator, pyast.cmpop, pyast.boolop, pyast.unaryop)) or _py_noop(n):
                     return
                 if name not in PY_SKIP:
                     out.append(PY_CANON.get(name, name.upper()))
@@ -337,7 +529,14 @@ UNIT_MIN_FP = 6       # a function needs this many fingerprints (after boilerpla
 UNIT_CONTAIN = 0.7    # share of a function's fingerprints that must appear in the suspect
 UNIT_COMMON = 4       # a fingerprint found in this many of your own functions is boilerplate
 UNIT_MODERATE = 8     # matched fingerprints across functions of one original file, for Moderate
-UNIT_STRONG = 40      # ... and for Strong (needs 2+ functions)
+UNIT_STRONG = 16      # ... and for Strong (needs 2+ functions; none of 11,300 unrelated files matched even 2)
+SHORT_K = 8           # short functions also keep every 8-token sequence: a small edit spoils fewer of them
+SHORT_TOKENS = (40, 160)   # function size (tokens) that gets them; longer ones have enough 12-token fingerprints
+SHORT_DISTINCT = 0.8  # share of a short function's sequences that must be distinct (not a repeated line pattern)
+SHORT_CONTAIN = 0.7   # share of those sequences a rewritten short function keeps (GPTCloneBench: 90%+ of copies)
+UNIT_RATE_MIN = 200   # other functions' fingerprints needed to estimate a suspect's chance rate
+UNIT_WHOLE = 0.7      # a small function found (nearly) whole counts on its own, like BigCloneEval's 6-line clones
+UNIT_WHOLE_MIN = 7    # ... if it has this many fingerprints (about 40 tokens); shorter ones are everyday idioms
 
 
 
@@ -346,6 +545,23 @@ def _py_parse(text: str):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         return pyast.parse(text)
+
+
+def _sig_start(masked: str, i: int) -> int:
+    """Where the statement before the `{` at i starts: back to a `;`, `{` or `}` outside parentheses. Inside
+    them those are parameter types (`args: { a: string; b: number }`), not the end of the previous statement."""
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        c = masked[j]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            if depth == 0:
+                return j + 1
+            depth -= 1
+        elif depth == 0 and c in ";{}":
+            return j + 1
+    return 0
 
 
 def code_units(text: str, ext: str) -> list[str]:
@@ -357,14 +573,19 @@ def code_units(text: str, ext: str) -> list[str]:
             return []
         return [seg for n in pyast.walk(tree) if isinstance(n, (pyast.FunctionDef, pyast.AsyncFunctionDef))
                 if (seg := pyast.get_source_segment(text, n))]
+    if ext == ".rb":
+        return _ruby_units(text)
     if ext not in BRACE_EXT:
         return []
     clean = strip_comments(text, ext)
-    masked = _STR_MASK.sub(lambda m: '"' + "x" * (len(m.group()) - 2) + '"', clean)
+    if COMMENT.get(ext) == "//":
+        masked = _strip_slash_comments(clean, ext, mask=True)
+    else:
+        masked = _STR_MASK.sub(lambda m: '"' + "x" * (len(m.group()) - 2) + '"', clean)
     out, stack = [], []
     for i, ch in enumerate(masked):
         if ch == "{":
-            j = max(masked.rfind(";", 0, i), masked.rfind("}", 0, i), masked.rfind("{", 0, i)) + 1
+            j = _sig_start(masked, i)
             sig = masked[j:i]
             is_fn = "(" in sig and ")" in sig and not _CONTROL.match(sig)
             stack.append(j if is_fn else None)
@@ -372,6 +593,32 @@ def code_units(text: str, ext: str) -> list[str]:
             start = stack.pop()
             if start is not None and len(stack) <= 2:
                 out.append(clean[start:i + 1])
+    return out
+
+
+_RB_OPEN = re.compile(r"(?:def|class|module|if|unless|while|until|case|begin|for)\b")
+_RB_DO = re.compile(r"\bdo\b\s*(?:\|[^|]*\|)?\s*$")
+_RB_ASSIGN_OPEN = re.compile(r"=\s*(?:if|unless|case|begin|while|until)\b")
+_RB_END = re.compile(r"(?<![\w.:@$])end\b(?![?!:])")
+
+
+def _ruby_units(text: str) -> list[str]:
+    """Ruby methods by keyword balance: `def` (and every block opener) is closed by `end`. Modifier `if`/`while`
+    sit mid-line and open nothing; endless `def x = y` has no `end`."""
+    lines = _STR_MASK.sub(lambda m: '"' + "x" * (len(m.group()) - 2) + '"', strip_comments(text, ".rb")).split("\n")
+    out, stack = [], []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if _RB_OPEN.match(s) and not re.match(r"def\s+[\w.?!=\[\]<>+*/%-]+(?:\([^)]*\))?\s*=[^=~>]", s):
+            stack.append((s.startswith("def"), i))
+        elif _RB_ASSIGN_OPEN.search(s) or _RB_DO.search(s):
+            stack.append((False, i))
+        for _ in _RB_END.finditer(s):
+            if not stack:
+                break
+            is_def, start = stack.pop()
+            if is_def and len(stack) <= 3:
+                out.append("\n".join(lines[start:i + 1]))
     return out
 
 
@@ -393,6 +640,89 @@ def unit_fingerprints(text: str, ext: str) -> list[set[int]]:
         if len(u) >= UNIT_MIN_FP:
             out.append(u)
     return out
+
+
+def short_fingerprints(text: str, ext: str) -> list[set[int]]:
+    out = []
+    for seg in code_units(text, ext):
+        raw = normalize(seg, ext)
+        if not raw or sum(t in UNIT_DATA for t in raw) / len(raw) > UNIT_MAX_DATA:
+            continue
+        toks = [t for t in raw if t not in UNIT_DROP]
+        if SHORT_TOKENS[0] <= len(toks) <= SHORT_TOKENS[1]:
+            grams = kgram_hashes(toks, SHORT_K)
+            # A run of look-alike lines (an import block, field-by-field setup) repeats its sequences; it matches
+            # any other such run, so it is no evidence.
+            if len(set(grams)) >= SHORT_DISTINCT * len(grams):
+                out.append(set(grams))
+    return out
+
+
+LIT_CHARS = 20       # a string line this long, with 3+ words, is text someone wrote, not a stock token
+LIT_MIN = 4          # distinct lines of your strings a suspect must hold
+LIT_COMMON = 3       # a line in this many of your own files is boilerplate (a license line, a stock message)
+TEMPLATE_MIN = 20    # code lines in strings (a script, a query) that make a template; a match needs this many
+TEMPLATE_SHARE = 0.5   # and this share of the template: a few generated lines of code are in many programs
+# A copied template this big is Strong on its own: no unrelated file shares more than 4 template lines with any
+# original (11,284 files, Dec 2026), and a whole embedded script copied is a copy of that file's work.
+TEMPLATE_STRONG = 40
+
+
+# Where ' and ` quote text. Elsewhere ' is a character or a Rust lifetime, and a match from one `'a` to the next
+# spans code, not a string.
+_SQ_TEXT = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rb", ".php", ".lua", ".pl", ".sh"}
+_BT_TEXT = {".go", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+
+
+_PLAIN_WORD = re.compile(r"[(\"'`]?[A-Za-z][A-Za-z'-]*[.,:;!?)\"'`]*")
+
+
+def literal_fingerprints(text: str, ext: str, code: bool = False) -> set[int]:
+    """The text inside string literals, one hash per line of it. The other layers read every string as one
+    token, so a copied help text, error message or embedded script shows only as its code around it.
+    With code, the other lines instead: a shell script, SQL or HTML template kept in a string."""
+    out = set()
+    quotes = '"' + ("'" if ext in _SQ_TEXT else "") + ("`" if ext in _BT_TEXT else "")
+    for t in TOKEN_RE.findall(strip_comments(text, ext)):
+        if t[0] not in quotes:
+            continue
+        for piece in re.split(r"\n|\\n", t[1:-1]):
+            words = piece.split()
+            line = " ".join(words)
+            # prose, not code kept in a string (a code generator's `payload.issues.push(iss);`): mostly plain words
+            plain = sum(bool(_PLAIN_WORD.fullmatch(w)) for w in words)
+            prose = plain >= 3 and plain >= 0.6 * len(words)
+            if len(line) >= LIT_CHARS and (prose if not code else
+                                           not prose and len(re.findall(r"[A-Za-z]{2,}", line)) >= 3):
+                out.add(int.from_bytes(hashlib.blake2b(line.encode(), digest_size=6).digest(), "big"))
+    return out
+
+
+def template_fingerprints(text: str, ext: str) -> set[int]:
+    """Code lines kept in strings, for a file that has a template's worth of them (TEMPLATE_MIN)."""
+    t = literal_fingerprints(text, ext, code=True)
+    return t if len(t) >= TEMPLATE_MIN else set()
+
+
+def tmpl_common(data: dict) -> set[int]:
+    if "_tcommon" not in data:
+        c = Counter(fp for f in data["files"].values() for fp in f.get("tmpl", ()))
+        data["_tcommon"] = {fp for fp, n in c.items() if n >= LIT_COMMON}
+    return data["_tcommon"]
+
+
+def lit_common(data: dict) -> set[int]:
+    if "_lcommon" not in data:
+        c = Counter(fp for f in data["files"].values() for fp in f.get("lits", ()))
+        data["_lcommon"] = {fp for fp, n in c.items() if n >= LIT_COMMON}
+    return data["_lcommon"]
+
+
+def short_common(data: dict) -> set[int]:
+    if "_scommon" not in data:
+        c = Counter(fp for f in data["files"].values() for u in f.get("shorts", []) for fp in u)
+        data["_scommon"] = {fp for fp, n in c.items() if n >= UNIT_COMMON}
+    return data["_scommon"]
 
 
 def unit_common(data: dict) -> set[int]:
@@ -1031,8 +1361,8 @@ def canary_raw(key: str, c: dict) -> int:
 def _smallest_modulus(raw: list[int], got: list[int]) -> int | None:
     """The smallest n >= 2 with raw[i] % n == got[i] for every probe, or None. n must divide every
     raw[i] - got[i] and exceed every got[i]; such an n exists exactly when the gcd of the differences does."""
-    if any(g < 0 or g > r for g, r in zip(got, raw)):
-        return None
+    if any(not isinstance(g, int) or isinstance(g, bool) or g < 0 or g > r for g, r in zip(got, raw)):
+        return None     # a float (JavaScript numbers, a Python division) or a negative is no bucket of this hash
     g = 0
     for r, v in zip(raw, got):
         g = math.gcd(g, r - v)
@@ -1346,6 +1676,9 @@ def load_vault(path: str | Path) -> dict:
     for f in data["files"].values():
         f["tok"], f["ast"] = unpack(f["tok"]), unpack(f["ast"])
         f["units"] = [unpack(u) for u in f.get("units", [])]
+        f["shorts"] = [unpack(u) for u in f.get("shorts", [])]
+        f["lits"] = unpack(f.get("lits", ""))
+        f["tmpl"] = unpack(f.get("tmpl", ""))
     return data
 
 
@@ -1432,7 +1765,7 @@ probe is kept in a hash-chained log. Never paste canary probes or outputs into a
 | Grade | Criteria |
 |---|---|
 | **Definitive** | A known marker with some of its file's code (or a file too small to compare), OR canary behavior (4+/6 at the reference bucket count, or 12/12 in another call form) |
-| **Strong** | Project tag with an unknown file suffix, OR a known marker without its file's code, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR moderate evidence from two different layers |
+| **Strong** | Project tag with an unknown file suffix, OR a known marker without its file's code, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR 40+ lines of an embedded script or template copied, OR moderate evidence from two different layers |
 | **Moderate** | Structural similarity 35–60%, OR at least one function copied, OR one canary constant of 9+ digits in source code (a lone shorter constant, or any constant in a data file, is coincidence) |
 | **Lead only** | Matched a string/identifier query but no verification layer fired |
 
@@ -1530,7 +1863,9 @@ def write_vault(path: Path, data: dict) -> None:
 
 def serializable(data: dict) -> dict:
     out = {k: v for k, v in data.items() if not k.startswith("_")}   # caches and run-time policy stay out
-    out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])]}
+    out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])],
+                        "shorts": [pack(u) for u in v.get("shorts", [])], "lits": pack(v.get("lits", set())),
+                        "tmpl": pack(v.get("tmpl", set()))}
                     for k, v in data["files"].items()}
     return out
 
@@ -1668,6 +2003,9 @@ def build_index(root: Path, files: list[Path], secret: bytes, ptag: str, canarie
         fps = fingerprints(text, p.suffix.lower()) if not boiler else {"tok": set(), "ast": set()}
         idx[rel] = {"ftag": ftag_of(secret, rel), "tok": fps["tok"], "ast": fps["ast"],
                     "units": [] if boiler else unit_fingerprints(text, p.suffix.lower()),
+                    "shorts": [] if boiler else short_fingerprints(text, p.suffix.lower()),
+                    "lits": set() if boiler else literal_fingerprints(text, p.suffix.lower()),
+                    "tmpl": set() if boiler else template_fingerprints(text, p.suffix.lower()),
                     "marked": bool(re.search(rf"\b{ptag}-[0-9a-f]{{8}}\b", text))}
     return idx
 
@@ -1860,7 +2198,10 @@ def cmd_mark(args):
         for rel, e in idx.items():
             o = data["files"][rel]
             # also refresh entries from vaults made before function-level fingerprints (0.6.0)
-            if (o["tok"], o["ast"]) != (e["tok"], e["ast"]) or (e["units"] and not o.get("units")):
+            # and before short-function sequences (2.0.1)
+            if ((o["tok"], o["ast"]) != (e["tok"], e["ast"]) or (e["units"] and not o.get("units"))
+                    or (e["shorts"] and not o.get("shorts")) or (e["lits"] and not o.get("lits")) or (e["tmpl"] and not o.get("tmpl"))
+                    or len(e["units"]) > len(o.get("units", []))):
                 data["files"][rel] = e
                 updated += 1
     if new or updated or inc_changed:
@@ -2060,8 +2401,30 @@ jobs:
 GRADES = ["definitive", "strong", "moderate"]
 MIN_FP = 15       # originals with fewer fingerprints than this are skipped structurally
 MIN_SHARED = 10   # a structural match needs at least this many shared fingerprints
+FILE_MASS_STRONG = 64   # fingerprints above chance from one original that make a Moderate share Strong
 SMALL_FP = 40     # originals with fewer fingerprints than this need the token and AST layers to agree
 FILE_COMMON = 4   # a token/AST fingerprint found in this many of your own files is boilerplate, not evidence
+
+
+IDIOM_SHARE = 0.5   # ... and they are only stubs when they are at most this share of the suspect
+IDIOM_TOKENS = 24   # a function this short (`Len() int { return len(s) }`, a getter, a trait stub) is an idiom
+
+
+def idiom_fps(text: str, ext: str, fps: dict[str, set[int]]) -> dict[str, set[int]]:
+    """Fingerprints that only exist because of the suspect's one-line functions. Interface stubs (Go's
+    Len/Swap/Less, a serde Serializer's `serialize_x` methods, getters) read the same in every project that
+    implements them, so they say nothing about copying. They are left out on both sides of the comparison,
+    which works for vaults made by any version."""
+    units = [u for u in code_units(text, ext) if len([t for t in normalize(u, ext) if t not in UNIT_DROP]) <= IDIOM_TOKENS]
+    if not units:
+        return {"tok": set(), "ast": set()}
+    stripped = text
+    for u in units:
+        stripped = stripped.replace(u, "\n" * u.count("\n"), 1)
+    rest = fingerprints(stripped, ext)
+    out = {layer: fps[layer] - rest[layer] for layer in ("tok", "ast")}
+    # A file made mostly of short functions (a wrapper API) is its own content, not a few stubs in real code.
+    return {layer: (v if len(v) <= IDIOM_SHARE * len(fps[layer]) else set()) for layer, v in out.items()}
 
 
 def file_common(data: dict) -> dict[str, set[int]]:
@@ -2076,6 +2439,21 @@ def file_common(data: dict) -> dict[str, set[int]]:
     return data["_fcommon"]
 
 
+def _binom_tail(k: int, n: int, p: float) -> float:
+    """P(X >= k) for X ~ Binomial(n, p): the chance of k or more of n fingerprints turning up at rate p."""
+    if k <= 0:
+        return 1.0
+    if k > n or p <= 0:
+        return 0.0
+    if p >= 1:
+        return 1.0
+    # in logs: a big n (a file with thousands of string lines) overflows math.comb as a float
+    lp, lq, ln = math.log(p), math.log1p(-p), math.lgamma(n + 1)
+    terms = [ln - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * lp + (n - i) * lq for i in range(k, n + 1)]
+    top = max(terms)
+    return min(1.0, math.exp(top) * sum(math.exp(t - top) for t in terms))
+
+
 def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -> dict | None:
     thr = thresholds(data)
     min_shared = thr["min_shared"]
@@ -2087,40 +2465,130 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
         (markers_known if m.group(1) in known else markers_unknown).append(known.get(m.group(1), m.group(0)))
     exempt = fingerprint_exempt("", text, ext)       # a generated or names-only file: markers and canaries only
     fps = fingerprints(text, ext) if not exempt else {"tok": set(), "ast": set()}
+    idiom = idiom_fps(text, ext, fps) if not exempt else {"tok": set(), "ast": set()}
     common = unit_common(data)
     fcommon = file_common(data)
     shared_by: dict[str, int] = {}
-    ufps = (winnow(unit_tokens(text, ext), UNIT_K, 6)
-            if not exempt and any(f.get("units") for f in data["files"].values()) else set())
+    # Functions are checked even in a file marked generated: the header is one line anyone can paste above copied
+    # code, and your vault holds no generated code, so a whole function of yours inside one is still yours.
+    utoks = unit_tokens(text, ext) if any(f.get("units") for f in data["files"].values()) else []
+    ufps = winnow(utoks, UNIT_K, 6)
+    # Every k-gram of the suspect too, not only a winnowed sample: a short function has few fingerprints, and the
+    # sample can miss some by where its windows fall even when the function is copied whole.
+    udense = set(kgram_hashes(utoks, UNIT_K)) if utoks else set()
+    sdense = set(kgram_hashes(utoks, SHORT_K)) if utoks and any(f.get("shorts") for f in data["files"].values()) else set()
+    scommon = short_common(data) if sdense else set()
+    slist = [u - scommon for f in data["files"].values() for u in f.get("shorts", [])] if sdense else []
+    sall = set().union(*slist) if slist else set()
+    shits = len(sall & sdense)
+    slits = literal_fingerprints(text, ext) if any(f.get("lits") for f in data["files"].values()) else set()
+    lcommon = lit_common(data) if slits else set()
+    lall = set().union(*(f.get("lits", set()) for f in data["files"].values())) - lcommon if slits else set()
+    lhits = len(lall & slits)
+    stmpl = literal_fingerprints(text, ext, code=True) if any(f.get("tmpl") for f in data["files"].values()) else set()
+    tcommon = tmpl_common(data) if stmpl else set()
+    tall = set().union(*(f.get("tmpl", set()) for f in data["files"].values())) - tcommon if stmpl else set()
+    thits = len(tall & stmpl)
     struct = []
+    # Chance correction: a huge suspect (a 9 MB amalgamation, a vendored SDK) holds a share of nearly every file's
+    # common phrasing. The median share across all your files is what this suspect matches by being big; a copied
+    # file stands out above it. Scores are rescaled as (share - median) / (1 - median); 0 for normal-size files.
+    base = {}
+    for layer in ("tok", "ast"):
+        ratios = sorted(len(o & fps[layer]) / len(o) for f in data["files"].values()
+                        if len(o := f[layer] - fcommon[layer]) >= MIN_FP)
+        base[layer] = ratios[len(ratios) // 2] if len(ratios) >= 5 else 0.0
+    # The same for functions: the share of all your function fingerprints this suspect holds is its chance rate.
+    # A function counts as copied only if its hits are too many to be chance at that rate: a binomial tail under
+    # 1% spread over all your functions (Bonferroni). For an ordinary file the rate is ~0 and nothing changes.
+    ulist = [u - common for f in data["files"].values() for u in f.get("units", [])]
+    ulist = [u for u in ulist if len(u) >= UNIT_MIN_FP]
+    uall = set().union(*ulist) if ulist else set()
+    uhit, dhits = len(uall & ufps), len(uall & udense)
+    ualpha = 0.01 / max(1, len(ulist))
     for rel, f in data["files"].items():
         row = {"original": rel, "tok": 0.0, "ast": 0.0, "shared": 0, "units": 0, "unit_total": 0, "unit_mass": 0}
+        # The chance rate leaves this file out: its own copied functions are the signal, not the background.
+        # With too few other functions to measure a background (a tiny vault), there is none to correct for.
+        own = set().union(*f["units"]) - common if f.get("units") else set()
+        rest = len(uall) - len(own & uall)
+        urate = max(0, uhit - len(own & ufps)) / rest if rest >= UNIT_RATE_MIN else 0.0
+        drate = max(0, dhits - len(own & udense)) / rest if rest >= UNIT_RATE_MIN else 0.0
         for u in f.get("units", []):
             u = u - common
             if len(u) < UNIT_MIN_FP:
                 continue
             row["unit_total"] += 1
             hit = len(u & ufps)
-            if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN:
+            dhit = len(u & udense)
+            # a short function copied whole is a copy on its own, though its few fingerprints add up to little
+            whole = (len(u) >= UNIT_WHOLE_MIN and dhit / len(u) >= UNIT_WHOLE
+                     and _binom_tail(dhit, len(u), drate) <= ualpha)
+            # It lifts the file to Moderate only: one short function is a lead, not proof, so Strong still needs
+            # the fingerprints themselves to add up.
+            if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN and _binom_tail(hit, len(u), urate) <= ualpha:
                 row["units"] += 1
                 row["unit_mass"] += hit
+                row["unit_whole"] = row.get("unit_whole", 0) + whole
+            elif whole:
+                row["units"] += 1
+                row["unit_whole"] = row.get("unit_whole", 0) + 1
+        # Short functions rewritten a little: their 8-token sequences, with the same chance test. Overlapping
+        # sequences fall together, so the test counts one per SHORT_K of them. Moderate only, like the above.
+        if sdense and f.get("shorts"):
+            sown = set().union(*f["shorts"]) - scommon
+            srest = len(sall) - len(sown & sall)
+            srate = max(0, shits - len(sown & sdense)) / srest if srest >= UNIT_RATE_MIN else 0.0
+            step = SHORT_K
+            for u in f["shorts"]:
+                u = u - scommon
+                if len(u) < 2 * SHORT_K:
+                    continue
+                h = len(u & sdense)
+                if h / len(u) >= SHORT_CONTAIN and _binom_tail(h // step, len(u) // step, srate) <= ualpha:
+                    row["unit_short"] = row.get("unit_short", 0) + 1
+        # The text of its strings: lines of your messages, help text or templates, with the same chance test.
+        # A lead like one short function: it counts with them as one layer, so it raises nothing to Strong alone.
+        if slits and f.get("lits"):
+            lown = f["lits"] - lcommon
+            h = len(lown & slits)
+            if h >= LIT_MIN:
+                lrest = len(lall) - len(lown)
+                lrate = max(0, lhits - h) / lrest if lrest >= UNIT_RATE_MIN else 0.0
+                if _binom_tail(h, len(lown), lrate) <= ualpha:
+                    row["lits"] = h
+        # A template kept in strings (a shell completion script, an HTML page, SQL): most of its lines at once.
+        if stmpl and f.get("tmpl"):
+            town = f["tmpl"] - tcommon
+            h = len(town & stmpl)
+            if h >= TEMPLATE_MIN and h >= TEMPLATE_SHARE * len(town):
+                trest = len(tall) - len(town)
+                trate = max(0, thits - h) / trest if trest >= UNIT_RATE_MIN else 0.0
+                if _binom_tail(h, len(town), trate) <= ualpha:
+                    row["tmpl"] = h
         small = False
         for layer in ("tok", "ast"):
             orig = f[layer] - fcommon[layer]
+            if len(orig - idiom[layer]) >= MIN_FP:   # judge on the real code; a file that is all stubs keeps them
+                orig = orig - idiom[layer]
             if len(orig) < MIN_FP:          # too small to fingerprint meaningfully
                 continue
             small = small or len(orig) < SMALL_FP
             shared = len(orig & fps[layer])
             shared_by[rel] = max(shared_by.get(rel, 0), shared)
             if shared >= min_shared:        # evidence floor: a few boilerplate lines aren't a copy
-                row[layer] = round(shared / len(orig), 3)
+                b = base[layer]
+                row[layer] = round(max(0.0, (shared / len(orig) - b) / (1 - b)), 3)
+                row["mass"] = max(row.get("mass", 0), round(row[layer] * len(orig)))
                 row["shared"] = max(row["shared"], shared)
         # A small original (a constants table, a short helper module) shares its few fingerprints with much
         # unrelated code in one layer or the other; only a copy matches both. The layers must agree.
         row["score"] = min(row["tok"], row["ast"]) if small else max(row["tok"], row["ast"])
-        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE:
+        if row.get("unit_short") and not row.get("unit_whole"):
+            row["unit_whole"] = row["unit_short"]
+        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE or row.get("unit_whole") or row.get("lits") or row.get("tmpl"):
             struct.append(row)
-    struct.sort(key=lambda r: (-r["score"], -r["unit_mass"]))
+    struct.sort(key=lambda r: (-r["score"], -r["unit_mass"], -r.get("unit_whole", 0)))
     # Canary constants only count in source code: data files (CSV, logs, ID lists, dumps) are full of
     # numbers and match a single constant by chance.
     lits = int_literals(text) if ext in COMMENT and data["canaries"] else set()
@@ -2148,10 +2616,18 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     uncorroborated = [m for m in markers_known if m not in corroborated]
     top = struct[0]["score"] if struct else 0
     units_strong = any(r["unit_mass"] >= thr["unit_strong"] and r["units"] >= 2 for r in struct)
+    # Half of a big file is under the Strong share but is a lot of copied code: 64+ fingerprints above chance
+    # from one original, at a Moderate share. Unrelated files peak at 34 (11,284 files, Dec 2026).
+    units_strong = units_strong or any(r["score"] >= thr["moderate"] and r.get("mass", 0) >= FILE_MASS_STRONG for r in struct)
+    units_strong = units_strong or any(r.get("tmpl", 0) >= TEMPLATE_STRONG for r in struct)
     # Moderate evidence from two different layers (whole-file shape, copied functions, a canary constant) counts as
     # strong. Each layer alone flagged none of 4,700+ unrelated real files (tests/benchmark.py and the calibration
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
-    layers = sum([top >= thr["moderate"], any(r["unit_mass"] >= UNIT_MODERATE for r in struct), bool(consts)])
+    # Layers count per original: whole-file shape of one file and copied functions of another are two weak
+    # leads, not one corroborated finding (a 9 MB amalgamation matched one file's shape and another's helper).
+    layers = max([(r["score"] >= thr["moderate"])
+                  + (r["unit_mass"] >= UNIT_MODERATE or bool(r.get("unit_whole")) or bool(r.get("lits")) or bool(r.get("tmpl")))
+                  for r in struct] or [0]) + bool(consts)
     if corroborated or full:
         grade = "definitive"
     elif (markers_unknown or uncorroborated or any(len(h) >= 2 for h in consts.values()) or top >= thr["strong"] or units_strong
@@ -2200,6 +2676,12 @@ def describe(r: dict) -> list[str]:
             ev.append(f"structure matches `{s['original']}` (token {s['tok']:.0%}, AST {s['ast']:.0%})")
         if s.get("units"):
             ev.append(f"{s['units']} of {s['unit_total']} functions of `{s['original']}` copied")
+        elif s.get("unit_short"):
+            ev.append(f"{s['unit_short']} short function{'s' * (s['unit_short'] != 1)} of `{s['original']}` copied with small edits")
+        if s.get("lits"):
+            ev.append(f"{s['lits']} lines of text from the strings in `{s['original']}`")
+        if s.get("tmpl"):
+            ev.append(f"{s['tmpl']} lines of the script or template kept in the strings of `{s['original']}`")
     return ev
 
 
@@ -2915,7 +3397,7 @@ HUNT_SOURCES = ("code", "forks", "pypi", "npm")
 # It tunes a hunt for one project: whose repos are fine, which paths to ignore, which sources to search and how
 # much evidence each grade needs. Every key is optional; the defaults are the calibrated ones (tests/benchmark.py).
 POLICY_NAMES = ("trapr.toml", "trapr.json")
-DEFAULT_THRESHOLDS = {"moderate": 0.35, "strong": 0.6, "min_shared": 10, "unit_strong": 40, "repo_spread": 5}
+DEFAULT_THRESHOLDS = {"moderate": 0.35, "strong": 0.6, "min_shared": 10, "unit_strong": 16, "repo_spread": 5}
 POLICY_KEYS = {"sources", "plugins", "exclude_owners", "allow_repos", "skip_paths", "thresholds", "stoplist"}
 
 
@@ -3573,6 +4055,10 @@ def assess_evidence(r: dict, data: dict) -> dict:
         detail = f"structure matches `{s['original']}` (token {s['tok']:.0%}, AST {s['ast']:.0%})"
         if s.get("units"):
             detail += f", {s['units']} of {s['unit_total']} functions"
+        if s.get("lits"):
+            detail += f", {s['lits']} lines of its string text"
+        if s.get("tmpl"):
+            detail += f", {s['tmpl']} lines of its embedded template"
         items.append({"kind": "structure", "weight": "strong" if strong else "weak", "bits": None, "detail": detail})
     if r.get("repo_reason"):
         items.append({"kind": "repository", "weight": "strong", "bits": None,

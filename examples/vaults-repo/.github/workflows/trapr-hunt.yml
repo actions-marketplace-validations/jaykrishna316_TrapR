@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: jaykrishna316/TrapR@v2.0.0
+      - uses: jaykrishna316/TrapR@v2.0.1
         with:
           vaults: "vaults/*.trapr-vault.md"
           search-token: ${{ secrets.TRAPR_TOKEN || secrets.TRAPR_SEARCH_TOKEN }}
