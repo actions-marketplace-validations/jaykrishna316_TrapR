@@ -207,9 +207,37 @@ def strip_comments(text: str, ext: str) -> str:
     return "\n".join(out)
 
 
+_LIT = r"""(?:-?\d[\w.]*|"[^"\n]*"|'[^'\n]*'|true|false|True|False|None|nil|null|undefined)"""
+_NOOP_LINE = re.compile(rf"""\s*(?:;|pass|void\s*\(?\s*{_LIT}\s*\)?|\(\s*void\s*\)\s*{_LIT}|{_LIT}|assert!?\s*\(?\s*(?:true|True)\s*\)?
+    |(?:let\s+|var\s+)?_\s*(?::\s*\w+\s*)?:?=\s*{_LIT}|debug_assert!\s*\(\s*true\s*\))\s*;?\s*""", re.X)
+_DEAD_DECL = re.compile(rf"""[ \t]+(?!export\b|pub\b|public\b)(?:(?:let|var|const|final|static|auto|mut|my|local|[A-Za-z_][\w<>\[\]]*\*?)\s+)*
+    ([A-Za-z_]\w*)\s*(?::\s*[\w<>\[\]]+\s*)?:?=\s*{_LIT}\s*;?\s*""", re.X)
+
+
+def strip_noops(text: str) -> str:
+    """Blank out statements that do nothing, so padding a copy with them doesn't break its fingerprints: empty
+    statements, bare literals, `pass`, `void 0`, `(void)0`, `assert true`, a literal assigned to `_`, and a local
+    (an indented line) set to a literal and never used again (named once in the whole file). Line count is kept."""
+    lines = text.split("\n")
+    counts = None
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if _NOOP_LINE.fullmatch(line):
+            lines[i] = ""
+            continue
+        m = _DEAD_DECL.fullmatch(line)
+        if m:
+            if counts is None:
+                counts = Counter(re.findall(r"[A-Za-z_]\w*", text))
+            if counts[m.group(1)] == 1:
+                lines[i] = ""
+    return "\n".join(lines)
+
+
 def normalize(text: str, ext: str) -> list[str]:
     toks = []
-    for t in TOKEN_RE.findall(strip_comments(text, ext)):
+    for t in TOKEN_RE.findall(strip_noops(strip_comments(text, ext))):
         if t[0] in "\"'`":
             toks.append("S")
         elif t[0].isdigit():
@@ -284,10 +312,18 @@ PY_CANON = {"For": "LOOP", "While": "LOOP", "AsyncFor": "LOOP", "If": "COND", "I
 PY_SKIP = {"Module", "Expr", "Load", "Store", "Del", "arg", "keyword", "alias"}
 
 
+def _py_noop(n) -> bool:
+    """`pass`, a bare constant, `assert True`, `_ = <constant>`: statements that do nothing (see strip_noops)."""
+    return (isinstance(n, pyast.Pass) or isinstance(n, pyast.Expr) and isinstance(n.value, pyast.Constant)
+            or isinstance(n, pyast.Assert) and isinstance(n.test, pyast.Constant) and n.test.value is True
+            or isinstance(n, pyast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], pyast.Name)
+            and n.targets[0].id == "_" and isinstance(n.value, pyast.Constant))
+
+
 def ast_tokens(text: str, ext: str) -> list[str]:
     try:
         if HAVE_TS and ext in TS_LANG:
-            tree = _ts_parser(TS_LANG[ext]).parse(text.encode())
+            tree = _ts_parser(TS_LANG[ext]).parse((text if ext == ".py" else strip_noops(text)).encode())
             out, stack = [], [tree.root_node]
             while stack:
                 n = stack.pop()
@@ -307,7 +343,7 @@ def ast_tokens(text: str, ext: str) -> list[str]:
 
             def walk(n):
                 name = type(n).__name__
-                if isinstance(n, (pyast.operator, pyast.cmpop, pyast.boolop, pyast.unaryop)):
+                if isinstance(n, (pyast.operator, pyast.cmpop, pyast.boolop, pyast.unaryop)) or _py_noop(n):
                     return
                 if name not in PY_SKIP:
                     out.append(PY_CANON.get(name, name.upper()))
@@ -337,7 +373,7 @@ UNIT_MIN_FP = 6       # a function needs this many fingerprints (after boilerpla
 UNIT_CONTAIN = 0.7    # share of a function's fingerprints that must appear in the suspect
 UNIT_COMMON = 4       # a fingerprint found in this many of your own functions is boilerplate
 UNIT_MODERATE = 8     # matched fingerprints across functions of one original file, for Moderate
-UNIT_STRONG = 40      # ... and for Strong (needs 2+ functions)
+UNIT_STRONG = 16      # ... and for Strong (needs 2+ functions; none of 11,300 unrelated files matched even 2)
 
 
 
@@ -357,6 +393,8 @@ def code_units(text: str, ext: str) -> list[str]:
             return []
         return [seg for n in pyast.walk(tree) if isinstance(n, (pyast.FunctionDef, pyast.AsyncFunctionDef))
                 if (seg := pyast.get_source_segment(text, n))]
+    if ext == ".rb":
+        return _ruby_units(text)
     if ext not in BRACE_EXT:
         return []
     clean = strip_comments(text, ext)
@@ -372,6 +410,32 @@ def code_units(text: str, ext: str) -> list[str]:
             start = stack.pop()
             if start is not None and len(stack) <= 2:
                 out.append(clean[start:i + 1])
+    return out
+
+
+_RB_OPEN = re.compile(r"(?:def|class|module|if|unless|while|until|case|begin|for)\b")
+_RB_DO = re.compile(r"\bdo\b\s*(?:\|[^|]*\|)?\s*$")
+_RB_ASSIGN_OPEN = re.compile(r"=\s*(?:if|unless|case|begin|while|until)\b")
+_RB_END = re.compile(r"(?<![\w.:@$])end\b(?![?!:])")
+
+
+def _ruby_units(text: str) -> list[str]:
+    """Ruby methods by keyword balance: `def` (and every block opener) is closed by `end`. Modifier `if`/`while`
+    sit mid-line and open nothing; endless `def x = y` has no `end`."""
+    lines = _STR_MASK.sub(lambda m: '"' + "x" * (len(m.group()) - 2) + '"', strip_comments(text, ".rb")).split("\n")
+    out, stack = [], []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if _RB_OPEN.match(s) and not re.match(r"def\s+[\w.?!=\[\]<>+*/%-]+(?:\([^)]*\))?\s*=[^=~>]", s):
+            stack.append((s.startswith("def"), i))
+        elif _RB_ASSIGN_OPEN.search(s) or _RB_DO.search(s):
+            stack.append((False, i))
+        for _ in _RB_END.finditer(s):
+            if not stack:
+                break
+            is_def, start = stack.pop()
+            if is_def and len(stack) <= 3:
+                out.append("\n".join(lines[start:i + 1]))
     return out
 
 
@@ -1031,8 +1095,8 @@ def canary_raw(key: str, c: dict) -> int:
 def _smallest_modulus(raw: list[int], got: list[int]) -> int | None:
     """The smallest n >= 2 with raw[i] % n == got[i] for every probe, or None. n must divide every
     raw[i] - got[i] and exceed every got[i]; such an n exists exactly when the gcd of the differences does."""
-    if any(g < 0 or g > r for g, r in zip(got, raw)):
-        return None
+    if any(not isinstance(g, int) or isinstance(g, bool) or g < 0 or g > r for g, r in zip(got, raw)):
+        return None     # a float (JavaScript numbers, a Python division) or a negative is no bucket of this hash
     g = 0
     for r, v in zip(raw, got):
         g = math.gcd(g, r - v)
@@ -2064,6 +2128,24 @@ SMALL_FP = 40     # originals with fewer fingerprints than this need the token a
 FILE_COMMON = 4   # a token/AST fingerprint found in this many of your own files is boilerplate, not evidence
 
 
+IDIOM_TOKENS = 24   # a function this short (`Len() int { return len(s) }`, a getter, a trait stub) is an idiom
+
+
+def idiom_fps(text: str, ext: str, fps: dict[str, set[int]]) -> dict[str, set[int]]:
+    """Fingerprints that only exist because of the suspect's one-line functions. Interface stubs (Go's
+    Len/Swap/Less, a serde Serializer's `serialize_x` methods, getters) read the same in every project that
+    implements them, so they say nothing about copying. They are left out on both sides of the comparison,
+    which works for vaults made by any version."""
+    units = [u for u in code_units(text, ext) if len([t for t in normalize(u, ext) if t not in UNIT_DROP]) <= IDIOM_TOKENS]
+    if not units:
+        return {"tok": set(), "ast": set()}
+    stripped = text
+    for u in units:
+        stripped = stripped.replace(u, "\n" * u.count("\n"), 1)
+    rest = fingerprints(stripped, ext)
+    return {layer: fps[layer] - rest[layer] for layer in ("tok", "ast")}
+
+
 def file_common(data: dict) -> dict[str, set[int]]:
     """Fingerprints shared by many of the owner's own files (license headers, import blocks, `if __name__`),
     plus the vault's background stoplist. Neither says which file was copied, so neither counts. Cached per vault."""
@@ -2074,6 +2156,15 @@ def file_common(data: dict) -> dict[str, set[int]]:
             out[layer] = {fp for fp, n in c.items() if n >= FILE_COMMON} | set(data.get("_stop", {}).get(layer, ()))
         data["_fcommon"] = out
     return data["_fcommon"]
+
+
+def _binom_tail(k: int, n: int, p: float) -> float:
+    """P(X >= k) for X ~ Binomial(n, p): the chance of k or more of n fingerprints turning up at rate p."""
+    if p <= 0:
+        return 0.0
+    if p >= 1:
+        return 1.0
+    return min(1.0, sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1)))
 
 
 def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -> dict | None:
@@ -2087,12 +2178,29 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
         (markers_known if m.group(1) in known else markers_unknown).append(known.get(m.group(1), m.group(0)))
     exempt = fingerprint_exempt("", text, ext)       # a generated or names-only file: markers and canaries only
     fps = fingerprints(text, ext) if not exempt else {"tok": set(), "ast": set()}
+    idiom = idiom_fps(text, ext, fps) if not exempt else {"tok": set(), "ast": set()}
     common = unit_common(data)
     fcommon = file_common(data)
     shared_by: dict[str, int] = {}
     ufps = (winnow(unit_tokens(text, ext), UNIT_K, 6)
             if not exempt and any(f.get("units") for f in data["files"].values()) else set())
     struct = []
+    # Chance correction: a huge suspect (a 9 MB amalgamation, a vendored SDK) holds a share of nearly every file's
+    # common phrasing. The median share across all your files is what this suspect matches by being big; a copied
+    # file stands out above it. Scores are rescaled as (share - median) / (1 - median); 0 for normal-size files.
+    base = {}
+    for layer in ("tok", "ast"):
+        ratios = sorted(len(o & fps[layer]) / len(o) for f in data["files"].values()
+                        if len(o := f[layer] - fcommon[layer]) >= MIN_FP)
+        base[layer] = ratios[len(ratios) // 2] if len(ratios) >= 5 else 0.0
+    # The same for functions: the share of all your function fingerprints this suspect holds is its chance rate.
+    # A function counts as copied only if its hits are too many to be chance at that rate: a binomial tail under
+    # 1% spread over all your functions (Bonferroni). For an ordinary file the rate is ~0 and nothing changes.
+    ulist = [u - common for f in data["files"].values() for u in f.get("units", [])]
+    ulist = [u for u in ulist if len(u) >= UNIT_MIN_FP]
+    uall = set().union(*ulist) if ulist else set()
+    urate = len(uall & ufps) / len(uall) if uall and ufps else 0.0
+    ualpha = 0.01 / max(1, len(ulist))
     for rel, f in data["files"].items():
         row = {"original": rel, "tok": 0.0, "ast": 0.0, "shared": 0, "units": 0, "unit_total": 0, "unit_mass": 0}
         for u in f.get("units", []):
@@ -2101,19 +2209,22 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
                 continue
             row["unit_total"] += 1
             hit = len(u & ufps)
-            if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN:
+            if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN and _binom_tail(hit, len(u), urate) <= ualpha:
                 row["units"] += 1
                 row["unit_mass"] += hit
         small = False
         for layer in ("tok", "ast"):
             orig = f[layer] - fcommon[layer]
+            if len(orig - idiom[layer]) >= MIN_FP:   # judge on the real code; a file that is all stubs keeps them
+                orig = orig - idiom[layer]
             if len(orig) < MIN_FP:          # too small to fingerprint meaningfully
                 continue
             small = small or len(orig) < SMALL_FP
             shared = len(orig & fps[layer])
             shared_by[rel] = max(shared_by.get(rel, 0), shared)
             if shared >= min_shared:        # evidence floor: a few boilerplate lines aren't a copy
-                row[layer] = round(shared / len(orig), 3)
+                b = base[layer]
+                row[layer] = round(max(0.0, (shared / len(orig) - b) / (1 - b)), 3)
                 row["shared"] = max(row["shared"], shared)
         # A small original (a constants table, a short helper module) shares its few fingerprints with much
         # unrelated code in one layer or the other; only a copy matches both. The layers must agree.
@@ -2151,7 +2262,9 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     # Moderate evidence from two different layers (whole-file shape, copied functions, a canary constant) counts as
     # strong. Each layer alone flagged none of 4,700+ unrelated real files (tests/benchmark.py and the calibration
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
-    layers = sum([top >= thr["moderate"], any(r["unit_mass"] >= UNIT_MODERATE for r in struct), bool(consts)])
+    # Layers count per original: whole-file shape of one file and copied functions of another are two weak
+    # leads, not one corroborated finding (a 9 MB amalgamation matched one file's shape and another's helper).
+    layers = max([(r["score"] >= thr["moderate"]) + (r["unit_mass"] >= UNIT_MODERATE) for r in struct] or [0]) + bool(consts)
     if corroborated or full:
         grade = "definitive"
     elif (markers_unknown or uncorroborated or any(len(h) >= 2 for h in consts.values()) or top >= thr["strong"] or units_strong
@@ -2915,7 +3028,7 @@ HUNT_SOURCES = ("code", "forks", "pypi", "npm")
 # It tunes a hunt for one project: whose repos are fine, which paths to ignore, which sources to search and how
 # much evidence each grade needs. Every key is optional; the defaults are the calibrated ones (tests/benchmark.py).
 POLICY_NAMES = ("trapr.toml", "trapr.json")
-DEFAULT_THRESHOLDS = {"moderate": 0.35, "strong": 0.6, "min_shared": 10, "unit_strong": 40, "repo_spread": 5}
+DEFAULT_THRESHOLDS = {"moderate": 0.35, "strong": 0.6, "min_shared": 10, "unit_strong": 16, "repo_spread": 5}
 POLICY_KEYS = {"sources", "plugins", "exclude_owners", "allow_repos", "skip_paths", "thresholds", "stoplist"}
 
 
