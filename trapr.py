@@ -379,7 +379,7 @@ UNIT_COMMON = 4       # a fingerprint found in this many of your own functions i
 UNIT_MODERATE = 8     # matched fingerprints across functions of one original file, for Moderate
 UNIT_STRONG = 16      # ... and for Strong (needs 2+ functions; none of 11,300 unrelated files matched even 2)
 UNIT_RATE_MIN = 200   # other functions' fingerprints needed to estimate a suspect's chance rate
-UNIT_WHOLE = 0.9      # a small function found (nearly) whole counts on its own, like BigCloneEval's 6-line clones
+UNIT_WHOLE = 0.7      # a small function found (nearly) whole counts on its own, like BigCloneEval's 6-line clones
 UNIT_WHOLE_MIN = 7    # ... if it has this many fingerprints (about 40 tokens); shorter ones are everyday idioms
 
 
@@ -2230,13 +2230,18 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
             row["unit_total"] += 1
             hit = len(u & ufps)
             dhit = len(u & udense)
+            # a short function copied whole is a copy on its own, though its few fingerprints add up to little
+            whole = (len(u) >= UNIT_WHOLE_MIN and dhit / len(u) >= UNIT_WHOLE
+                     and _binom_tail(dhit, len(u), drate) <= ualpha)
+            # It lifts the file to Moderate only: one short function is a lead, not proof, so Strong still needs
+            # the fingerprints themselves to add up.
             if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN and _binom_tail(hit, len(u), urate) <= ualpha:
                 row["units"] += 1
                 row["unit_mass"] += hit
-            elif len(u) >= UNIT_WHOLE_MIN and dhit / len(u) >= UNIT_WHOLE and _binom_tail(dhit, len(u), drate) <= ualpha:
-                # a short function copied whole is a copy on its own, though its few fingerprints add up to little
+                row["unit_whole"] = row.get("unit_whole", 0) + whole
+            elif whole:
                 row["units"] += 1
-                row["unit_mass"] += UNIT_MODERATE
+                row["unit_whole"] = row.get("unit_whole", 0) + 1
         small = False
         for layer in ("tok", "ast"):
             orig = f[layer] - fcommon[layer]
@@ -2255,9 +2260,9 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
         # A small original (a constants table, a short helper module) shares its few fingerprints with much
         # unrelated code in one layer or the other; only a copy matches both. The layers must agree.
         row["score"] = min(row["tok"], row["ast"]) if small else max(row["tok"], row["ast"])
-        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE:
+        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE or row.get("unit_whole"):
             struct.append(row)
-    struct.sort(key=lambda r: (-r["score"], -r["unit_mass"]))
+    struct.sort(key=lambda r: (-r["score"], -r["unit_mass"], -r.get("unit_whole", 0)))
     # Canary constants only count in source code: data files (CSV, logs, ID lists, dumps) are full of
     # numbers and match a single constant by chance.
     lits = int_literals(text) if ext in COMMENT and data["canaries"] else set()
@@ -2293,7 +2298,8 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
     # Layers count per original: whole-file shape of one file and copied functions of another are two weak
     # leads, not one corroborated finding (a 9 MB amalgamation matched one file's shape and another's helper).
-    layers = max([(r["score"] >= thr["moderate"]) + (r["unit_mass"] >= UNIT_MODERATE) for r in struct] or [0]) + bool(consts)
+    layers = max([(r["score"] >= thr["moderate"]) + (r["unit_mass"] >= UNIT_MODERATE or bool(r.get("unit_whole")))
+                  for r in struct] or [0]) + bool(consts)
     if corroborated or full:
         grade = "definitive"
     elif (markers_unknown or uncorroborated or any(len(h) >= 2 for h in consts.values()) or top >= thr["strong"] or units_strong

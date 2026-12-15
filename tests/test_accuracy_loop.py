@@ -242,6 +242,8 @@ filler = {f"F{i}.java": "public class F%d {\n%s\n}\n" % (i, "\n".join(
     % (j, rng.randrange(99), rng.randrange(99), rng.randrange(99)) for j in range(4))) for i in range(30)}
 check("small copy: found in a one-file vault", grade(COPY, ".java", vault({"Digests.java": SHA})) != "none")
 check("small copy: found among 30 other files", grade(COPY, ".java", vault({"Digests.java": SHA, **filler})) != "none")
+check("small copy: one short function is a lead, not Strong",
+      grade(COPY, ".java", vault({"Digests.java": SHA, **filler})) == "moderate")
 OTHERJ = '''public class Store {
     public static void save(File dir, String name, byte[] data) throws IOException {
         File out = new File(dir, name + ".bin");
