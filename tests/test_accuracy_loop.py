@@ -5,7 +5,7 @@
 """
 Accuracy loop fixes (2.0.1): Ruby functions, no-op padding, chance correction for huge files, interface stubs,
 the Strong rule for two copied functions, canaries that return floats, short functions copied whole, copies under
-a generated-file header, the text in strings, and comments read the way the compiler reads them.
+a generated-file header, the text and templates in strings, and comments read the way the compiler reads them.
 
 Run:  python3 tests/test_accuracy_loop.py
 """
@@ -314,6 +314,20 @@ TSFN = '''export function datetime(args: { precision?: number | null; offset?: b
 '''
 check("functions: object types in the parameters still make a function",
       any(u.lstrip().startswith("export function datetime") for u in ts.code_units(TSFN, ".ts")))
+
+# 11. a template kept in strings (a shell completion script) copied into code of another shape
+SCRIPT = [f"    local cur_{i} prev_{i} words_{i} cword_{i}; _get_comp_words_by_ref -n =: cur_{i} prev_{i}" for i in range(30)]
+COMP = "package cli\n\nconst script = `\n" + "\n".join(SCRIPT) + "\n`\n"
+PASTE = "package other\n\nfunc gen() string {\n\tparts := []string{\n" + "\n".join(f'\t\t"{l.strip()}",' for l in SCRIPT[:24]) + "\n\t}\n\treturn strings.Join(parts, \"\\n\")\n}\n"
+tv = vault({"cli/comp.go": COMP, **GOFILL})
+check("templates: most of a copied script is found", grade(PASTE, ".go", tv) != "none", grade(PASTE, ".go", tv))
+FEW = "package other\n\nfunc gen() []string {\n\treturn []string{\n" + "\n".join(f'\t\t"{l.strip()}",' for l in SCRIPT[:8]) + "\n\t}\n}\n"
+check("templates: a few of its lines are not", grade(FEW, ".go", tv) == "none", grade(FEW, ".go", tv))
+BIG = [f"    compopt -o nospace; COMPREPLY+=( $(compgen -W $flags_{i} -- $cur) ) # step {i}" for i in range(50)]
+BIGF = "package cli\n\nconst big = `\n" + "\n".join(BIG) + "\n`\n"
+BIGP = "package other\n\nvar parts = []string{\n" + "\n".join(f'\t"{l.strip()}",' for l in BIG[:45]) + "\n}\n"
+bv = vault({"cli/big.go": BIGF, **GOFILL})
+check("templates: a whole copied script is strong", grade(BIGP, ".go", bv) == "strong", grade(BIGP, ".go", bv))
 
 n = sum(RESULTS)
 print(f"\n{n}/{len(RESULTS)} passed")

@@ -661,6 +661,11 @@ def short_fingerprints(text: str, ext: str) -> list[set[int]]:
 LIT_CHARS = 20       # a string line this long, with 3+ words, is text someone wrote, not a stock token
 LIT_MIN = 4          # distinct lines of your strings a suspect must hold
 LIT_COMMON = 3       # a line in this many of your own files is boilerplate (a license line, a stock message)
+TEMPLATE_MIN = 20    # code lines in strings (a script, a query) that make a template; a match needs this many
+TEMPLATE_SHARE = 0.5   # and this share of the template: a few generated lines of code are in many programs
+# A copied template this big is Strong on its own: no unrelated file shares more than 4 template lines with any
+# original (11,284 files, Dec 2026), and a whole embedded script copied is a copy of that file's work.
+TEMPLATE_STRONG = 40
 
 
 # Where ' and ` quote text. Elsewhere ' is a character or a Rust lifetime, and a match from one `'a` to the next
@@ -672,9 +677,10 @@ _BT_TEXT = {".go", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 _PLAIN_WORD = re.compile(r"[(\"'`]?[A-Za-z][A-Za-z'-]*[.,:;!?)\"'`]*")
 
 
-def literal_fingerprints(text: str, ext: str) -> set[int]:
+def literal_fingerprints(text: str, ext: str, code: bool = False) -> set[int]:
     """The text inside string literals, one hash per line of it. The other layers read every string as one
-    token, so a copied help text, error message or embedded script shows only as its code around it."""
+    token, so a copied help text, error message or embedded script shows only as its code around it.
+    With code, the other lines instead: a shell script, SQL or HTML template kept in a string."""
     out = set()
     quotes = '"' + ("'" if ext in _SQ_TEXT else "") + ("`" if ext in _BT_TEXT else "")
     for t in TOKEN_RE.findall(strip_comments(text, ext)):
@@ -685,9 +691,24 @@ def literal_fingerprints(text: str, ext: str) -> set[int]:
             line = " ".join(words)
             # prose, not code kept in a string (a code generator's `payload.issues.push(iss);`): mostly plain words
             plain = sum(bool(_PLAIN_WORD.fullmatch(w)) for w in words)
-            if len(line) >= LIT_CHARS and plain >= 3 and plain >= 0.6 * len(words):
+            prose = plain >= 3 and plain >= 0.6 * len(words)
+            if len(line) >= LIT_CHARS and (prose if not code else
+                                           not prose and len(re.findall(r"[A-Za-z]{2,}", line)) >= 3):
                 out.add(int.from_bytes(hashlib.blake2b(line.encode(), digest_size=6).digest(), "big"))
     return out
+
+
+def template_fingerprints(text: str, ext: str) -> set[int]:
+    """Code lines kept in strings, for a file that has a template's worth of them (TEMPLATE_MIN)."""
+    t = literal_fingerprints(text, ext, code=True)
+    return t if len(t) >= TEMPLATE_MIN else set()
+
+
+def tmpl_common(data: dict) -> set[int]:
+    if "_tcommon" not in data:
+        c = Counter(fp for f in data["files"].values() for fp in f.get("tmpl", ()))
+        data["_tcommon"] = {fp for fp, n in c.items() if n >= LIT_COMMON}
+    return data["_tcommon"]
 
 
 def lit_common(data: dict) -> set[int]:
@@ -1657,6 +1678,7 @@ def load_vault(path: str | Path) -> dict:
         f["units"] = [unpack(u) for u in f.get("units", [])]
         f["shorts"] = [unpack(u) for u in f.get("shorts", [])]
         f["lits"] = unpack(f.get("lits", ""))
+        f["tmpl"] = unpack(f.get("tmpl", ""))
     return data
 
 
@@ -1743,7 +1765,7 @@ probe is kept in a hash-chained log. Never paste canary probes or outputs into a
 | Grade | Criteria |
 |---|---|
 | **Definitive** | A known marker with some of its file's code (or a file too small to compare), OR canary behavior (4+/6 at the reference bucket count, or 12/12 in another call form) |
-| **Strong** | Project tag with an unknown file suffix, OR a known marker without its file's code, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR moderate evidence from two different layers |
+| **Strong** | Project tag with an unknown file suffix, OR a known marker without its file's code, OR both canary constants, OR structural similarity ≥ 60%, OR two or more functions copied (40+ matching fingerprints), OR 40+ lines of an embedded script or template copied, OR moderate evidence from two different layers |
 | **Moderate** | Structural similarity 35–60%, OR at least one function copied, OR one canary constant of 9+ digits in source code (a lone shorter constant, or any constant in a data file, is coincidence) |
 | **Lead only** | Matched a string/identifier query but no verification layer fired |
 
@@ -1842,7 +1864,8 @@ def write_vault(path: Path, data: dict) -> None:
 def serializable(data: dict) -> dict:
     out = {k: v for k, v in data.items() if not k.startswith("_")}   # caches and run-time policy stay out
     out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])],
-                        "shorts": [pack(u) for u in v.get("shorts", [])], "lits": pack(v.get("lits", set()))}
+                        "shorts": [pack(u) for u in v.get("shorts", [])], "lits": pack(v.get("lits", set())),
+                        "tmpl": pack(v.get("tmpl", set()))}
                     for k, v in data["files"].items()}
     return out
 
@@ -1982,6 +2005,7 @@ def build_index(root: Path, files: list[Path], secret: bytes, ptag: str, canarie
                     "units": [] if boiler else unit_fingerprints(text, p.suffix.lower()),
                     "shorts": [] if boiler else short_fingerprints(text, p.suffix.lower()),
                     "lits": set() if boiler else literal_fingerprints(text, p.suffix.lower()),
+                    "tmpl": set() if boiler else template_fingerprints(text, p.suffix.lower()),
                     "marked": bool(re.search(rf"\b{ptag}-[0-9a-f]{{8}}\b", text))}
     return idx
 
@@ -2176,7 +2200,7 @@ def cmd_mark(args):
             # also refresh entries from vaults made before function-level fingerprints (0.6.0)
             # and before short-function sequences (2.0.1)
             if ((o["tok"], o["ast"]) != (e["tok"], e["ast"]) or (e["units"] and not o.get("units"))
-                    or (e["shorts"] and not o.get("shorts")) or (e["lits"] and not o.get("lits"))
+                    or (e["shorts"] and not o.get("shorts")) or (e["lits"] and not o.get("lits")) or (e["tmpl"] and not o.get("tmpl"))
                     or len(e["units"]) > len(o.get("units", []))):
                 data["files"][rel] = e
                 updated += 1
@@ -2461,6 +2485,10 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     lcommon = lit_common(data) if slits else set()
     lall = set().union(*(f.get("lits", set()) for f in data["files"].values())) - lcommon if slits else set()
     lhits = len(lall & slits)
+    stmpl = literal_fingerprints(text, ext, code=True) if any(f.get("tmpl") for f in data["files"].values()) else set()
+    tcommon = tmpl_common(data) if stmpl else set()
+    tall = set().union(*(f.get("tmpl", set()) for f in data["files"].values())) - tcommon if stmpl else set()
+    thits = len(tall & stmpl)
     struct = []
     # Chance correction: a huge suspect (a 9 MB amalgamation, a vendored SDK) holds a share of nearly every file's
     # common phrasing. The median share across all your files is what this suspect matches by being big; a copied
@@ -2529,6 +2557,15 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
                 lrate = max(0, lhits - h) / lrest if lrest >= UNIT_RATE_MIN else 0.0
                 if _binom_tail(h, len(lown), lrate) <= ualpha:
                     row["lits"] = h
+        # A template kept in strings (a shell completion script, an HTML page, SQL): most of its lines at once.
+        if stmpl and f.get("tmpl"):
+            town = f["tmpl"] - tcommon
+            h = len(town & stmpl)
+            if h >= TEMPLATE_MIN and h >= TEMPLATE_SHARE * len(town):
+                trest = len(tall) - len(town)
+                trate = max(0, thits - h) / trest if trest >= UNIT_RATE_MIN else 0.0
+                if _binom_tail(h, len(town), trate) <= ualpha:
+                    row["tmpl"] = h
         small = False
         for layer in ("tok", "ast"):
             orig = f[layer] - fcommon[layer]
@@ -2549,7 +2586,7 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
         row["score"] = min(row["tok"], row["ast"]) if small else max(row["tok"], row["ast"])
         if row.get("unit_short") and not row.get("unit_whole"):
             row["unit_whole"] = row["unit_short"]
-        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE or row.get("unit_whole") or row.get("lits"):
+        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE or row.get("unit_whole") or row.get("lits") or row.get("tmpl"):
             struct.append(row)
     struct.sort(key=lambda r: (-r["score"], -r["unit_mass"], -r.get("unit_whole", 0)))
     # Canary constants only count in source code: data files (CSV, logs, ID lists, dumps) are full of
@@ -2582,13 +2619,14 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     # Half of a big file is under the Strong share but is a lot of copied code: 64+ fingerprints above chance
     # from one original, at a Moderate share. Unrelated files peak at 34 (11,284 files, Dec 2026).
     units_strong = units_strong or any(r["score"] >= thr["moderate"] and r.get("mass", 0) >= FILE_MASS_STRONG for r in struct)
+    units_strong = units_strong or any(r.get("tmpl", 0) >= TEMPLATE_STRONG for r in struct)
     # Moderate evidence from two different layers (whole-file shape, copied functions, a canary constant) counts as
     # strong. Each layer alone flagged none of 4,700+ unrelated real files (tests/benchmark.py and the calibration
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
     # Layers count per original: whole-file shape of one file and copied functions of another are two weak
     # leads, not one corroborated finding (a 9 MB amalgamation matched one file's shape and another's helper).
     layers = max([(r["score"] >= thr["moderate"])
-                  + (r["unit_mass"] >= UNIT_MODERATE or bool(r.get("unit_whole")) or bool(r.get("lits")))
+                  + (r["unit_mass"] >= UNIT_MODERATE or bool(r.get("unit_whole")) or bool(r.get("lits")) or bool(r.get("tmpl")))
                   for r in struct] or [0]) + bool(consts)
     if corroborated or full:
         grade = "definitive"
@@ -2642,6 +2680,8 @@ def describe(r: dict) -> list[str]:
             ev.append(f"{s['unit_short']} short function{'s' * (s['unit_short'] != 1)} of `{s['original']}` copied with small edits")
         if s.get("lits"):
             ev.append(f"{s['lits']} lines of text from the strings in `{s['original']}`")
+        if s.get("tmpl"):
+            ev.append(f"{s['tmpl']} lines of the script or template kept in the strings of `{s['original']}`")
     return ev
 
 
@@ -4017,6 +4057,8 @@ def assess_evidence(r: dict, data: dict) -> dict:
             detail += f", {s['units']} of {s['unit_total']} functions"
         if s.get("lits"):
             detail += f", {s['lits']} lines of its string text"
+        if s.get("tmpl"):
+            detail += f", {s['tmpl']} lines of its embedded template"
         items.append({"kind": "structure", "weight": "strong" if strong else "weak", "bits": None, "detail": detail})
     if r.get("repo_reason"):
         items.append({"kind": "repository", "weight": "strong", "bits": None,
