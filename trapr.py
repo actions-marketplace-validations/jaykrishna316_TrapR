@@ -54,7 +54,7 @@ import warnings
 from collections import Counter
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 try:
     from tree_sitter_language_pack import get_parser as _ts_parser

@@ -1,10 +1,40 @@
 # Changelog
 
-## Unreleased
+## 2.0.1 (2026-12-15)
 
-Fixes from an independent end-to-end test of 2.0.0 (real code, AI rewrites, ports, and a live template run).
+Fixes from an independent end-to-end test of 2.0.0 (real code, AI rewrites, ports, and a live template run), then
+eight rounds of accuracy work measured on real projects in seven languages, 11,284 unrelated files, BigCloneBench
+and GPTCloneBench.
 
-**Detection**
+**Accuracy loop**
+- **Partial copies.** Ruby methods are matched one by one. Statements that do nothing (`void 0`, `pass`, `_ = 0`,
+  unused literal locals) are ignored on both sides, so padding a copy no longer hides it. Two copied functions reach
+  Strong at 16 matched fingerprints (was 40); none of 11,284 unrelated files matched even two functions.
+- **Chance-corrected evidence.** File scores are measured against the share every suspect matches anyway, and a
+  copied function must beat a binomial chance bound measured on the other files of your project. Evidence layers
+  must point at the same original to add up to Strong. 64+ fingerprints above chance from one original are Strong.
+  One-line interface stubs (Go's `Len`/`Swap`/`Less`, getters) count only when they are a minority of the suspect.
+- **Short functions.** A short function copied whole counts on its own. One kept at 70% of its 12-token sequences,
+  or 70% of its 8-token sequences for functions of 40 to 160 tokens, is a Moderate lead. Vaults grow about 50%;
+  vaults from 2.0.0 scan as before, and `protect --update-existing` adds the new fields.
+- **Generated-file headers** no longer hide copied functions: a pasted `Code generated ... DO NOT EDIT` line made
+  the scanner skip the file. The vault still holds no generated code.
+- **Text and code in strings.** Prose lines in strings (help text, messages) are a lead layer. Code kept in strings
+  (shell completion scripts, SQL, HTML templates) is fingerprinted: 20+ shared lines are a lead, 40+ are Strong.
+  Unrelated files share at most 4 such lines.
+- **Comments are read the way the compiler does.** A `//` inside a template literal, a regex or a Rust raw string
+  no longer cuts the line, which lost TypeScript functions (616 found in the test project, now 787). Signatures with
+  object-typed parameters are found.
+- Fixed: a canary that returns a float or a negative crashed the scan; the chance math overflowed on files with
+  thousands of string lines.
+
+Measured on the project suite, Strong or above, from the loop's first baseline: edited copies (functions dropped,
+reordered, statements changed) Python 79 to 96%, Go 70 to 97%, C 77 to 93%, Ruby 88 to 95%, TypeScript 74 to 82%;
+three functions pasted into another file Python 38 to 92%, Ruby 37 to 84%. BigCloneBench renamed copies 56 to 100%
+found. On 11,284 unrelated files: 0 false Strong and 6 Moderate leads (0.05%). Still weak: half of a small file
+(49 to 79% Strong) and one short function pasted alone (often only a lead).
+
+**Detection (end-to-end test fixes)**
 - **Canaries in files with `from __future__` imports are run again.** The sandbox wrapped the future import in
   try/except, which is a SyntaxError, so no canary in such a file was ever checked (Definitive fell to Strong or
   Lead). Protect itself places canaries in these files. Measured: 23 of 23 such host files Definitive, was 1 of 23.

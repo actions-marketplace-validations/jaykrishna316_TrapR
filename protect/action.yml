@@ -8,7 +8,7 @@ branding:
 # Use it from a workflow in your PRIVATE vaults repo (see examples/vaults-repo/.github/workflows/trapr-protect.yml):
 #
 #   - uses: actions/checkout@v7
-#   - uses: jaykrishna316/TrapR/protect@v2.0.0
+#   - uses: jaykrishna316/TrapR/protect@v2.0.1
 #     with:
 #       repo: you/your-project
 #       license: MIT

@@ -15,6 +15,10 @@
 
 Mapmakers used to draw fake "trap streets", roads that don't exist, to prove when someone copied their map. **TrapR** does the same for code.
 
+> **New in 2.0.1:** partial and edited copies are found far more often in Python, Go, C, Ruby, TypeScript, JavaScript
+> and Rust, with chance-corrected evidence and still no false Strong on 11,284 unrelated files; canaries are checked in
+> files with `from __future__` imports; generated files and re-export modules no longer raise false suspects.
+>
 > **New in 2.0.0:** ModelScope tests whether AI models can reproduce your code, with five probe strategies,
 > decoy-canary controls, Levels 0 to 3 and a hash-chained experiment log; every finding states how sure it is
 > (definitive, strong or lead); `trapr graph` maps where your code went; `trapr exposure` tracks model results over time;
@@ -39,7 +43,7 @@ TrapR never sees or stores your key.
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: jaykrishna316/TrapR/protect@v2.0.0
+- uses: jaykrishna316/TrapR/protect@v2.0.1
   with:
     repo: you/your-project
     license: MIT
@@ -58,7 +62,7 @@ The agent follows [`AGENTS.md`](AGENTS.md): it confirms the license, runs a dry 
 
 **2. One file, no install**
 ```bash
-curl -fsSLo ~/trapr.py https://raw.githubusercontent.com/jaykrishna316/TrapR/v2.0.0/trapr.py
+curl -fsSLo ~/trapr.py https://raw.githubusercontent.com/jaykrishna316/TrapR/v2.0.1/trapr.py
 cd ~/code/my-project
 python3 ~/trapr.py protect --license MIT --owner "Your Name"
 git diff --stat                     # review, then commit and push
@@ -147,7 +151,7 @@ others still run.
 [`examples/vaults-repo`](examples/vaults-repo/.github/workflows/trapr-hunt.yml):
 
 ```yaml
-- uses: jaykrishna316/TrapR@v2.0.0
+- uses: jaykrishna316/TrapR@v2.0.1
   with:
     vaults: "vaults/*.trapr-vault.md"
     search-token: ${{ secrets.TRAPR_SEARCH_TOKEN }}   # fine-grained PAT, public read
@@ -270,11 +274,11 @@ Every new file should carry a build reference before it reaches main. Two pieces
 holds the key:
 
 1. In the protected repo, add the check `trapr gate-workflow` prints and make **trapr-gate** a required
-   status check. It calls TrapR's pinned gate action (`jaykrishna316/TrapR/gate@v2.0.0`) and fails while any
+   status check. It calls TrapR's pinned gate action (`jaykrishna316/TrapR/gate@v2.0.1`) and fails while any
    source file lacks a build reference. `--inline` prints a self-contained workflow instead.
 2. In your private vaults repo, add [`trapr-sync.yml`](examples/vaults-repo/trapr-sync.yml), list your repos in
    `trapr-sync.json`, and give it a fine-grained token with write access to them. It calls TrapR's pinned sync
-   action (`jaykrishna316/TrapR/sync@v2.0.0`), so there's no script to copy or keep up to date. When the gate fails,
+   action (`jaykrishna316/TrapR/sync@v2.0.1`), so there's no script to copy or keep up to date. When the gate fails,
    the sync marks the pull request's branch with a comment-only commit and the check passes. It also keeps the
    vault's fingerprints current.
 
@@ -365,8 +369,9 @@ and the build fails if accuracy drops below the recorded floor.
 | **Unrelated code flagged** | 0 of 58 | **0 of 58** |
 
 "Caught" here includes 🟡 Moderate, a lead to review. In the benchmark the pasted single function is each module's
-largest. On real code, one renamed function pasted alone is a lead about half the time and rarely 🟠 Strong; three
-functions are Strong about half the time and a lead or better nearly always.
+largest. On real code (2.0.1, one real project each in Python, JavaScript, TypeScript, Go, Rust, C and Ruby), one renamed
+function pasted alone is a lead 81 to 100% of the time but 🟠 Strong only 3 to 41%; three functions are Strong 61 to
+100% of the time; half of a file is Strong 49 to 79%. Across 11,284 unrelated files, 6 were leads and none was Strong.
 
 On real code, the function layer was also checked against **4,700+ files from 23 unrelated open-source projects**
 (Python, JavaScript and Java, including other rate limiters and circuit breakers), with Neo and Braxis as the
