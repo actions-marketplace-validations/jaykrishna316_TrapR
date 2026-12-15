@@ -486,6 +486,39 @@ def short_fingerprints(text: str, ext: str) -> list[set[int]]:
     return out
 
 
+LIT_CHARS = 20       # a string line this long, with 3+ words, is text someone wrote, not a stock token
+LIT_MIN = 4          # distinct lines of your strings a suspect must hold
+LIT_COMMON = 3       # a line in this many of your own files is boilerplate (a license line, a stock message)
+
+
+# Where ' and ` quote text. Elsewhere ' is a character or a Rust lifetime, and a match from one `'a` to the next
+# spans code, not a string.
+_SQ_TEXT = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rb", ".php", ".lua", ".pl", ".sh"}
+_BT_TEXT = {".go", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+
+
+def literal_fingerprints(text: str, ext: str) -> set[int]:
+    """The text inside string literals, one hash per line of it. The other layers read every string as one
+    token, so a copied help text, error message or embedded script shows only as its code around it."""
+    out = set()
+    quotes = '"' + ("'" if ext in _SQ_TEXT else "") + ("`" if ext in _BT_TEXT else "")
+    for t in TOKEN_RE.findall(strip_comments(text, ext)):
+        if t[0] not in quotes:
+            continue
+        for piece in re.split(r"\n|\\n", t[1:-1]):
+            line = " ".join(piece.split())
+            if len(line) >= LIT_CHARS and len(re.findall(r"[A-Za-z]{2,}", line)) >= 3:
+                out.add(int.from_bytes(hashlib.blake2b(line.encode(), digest_size=6).digest(), "big"))
+    return out
+
+
+def lit_common(data: dict) -> set[int]:
+    if "_lcommon" not in data:
+        c = Counter(fp for f in data["files"].values() for fp in f.get("lits", ()))
+        data["_lcommon"] = {fp for fp, n in c.items() if n >= LIT_COMMON}
+    return data["_lcommon"]
+
+
 def short_common(data: dict) -> set[int]:
     if "_scommon" not in data:
         c = Counter(fp for f in data["files"].values() for u in f.get("shorts", []) for fp in u)
@@ -1445,6 +1478,7 @@ def load_vault(path: str | Path) -> dict:
         f["tok"], f["ast"] = unpack(f["tok"]), unpack(f["ast"])
         f["units"] = [unpack(u) for u in f.get("units", [])]
         f["shorts"] = [unpack(u) for u in f.get("shorts", [])]
+        f["lits"] = unpack(f.get("lits", ""))
     return data
 
 
@@ -1630,7 +1664,7 @@ def write_vault(path: Path, data: dict) -> None:
 def serializable(data: dict) -> dict:
     out = {k: v for k, v in data.items() if not k.startswith("_")}   # caches and run-time policy stay out
     out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])],
-                        "shorts": [pack(u) for u in v.get("shorts", [])]}
+                        "shorts": [pack(u) for u in v.get("shorts", [])], "lits": pack(v.get("lits", set()))}
                     for k, v in data["files"].items()}
     return out
 
@@ -1769,6 +1803,7 @@ def build_index(root: Path, files: list[Path], secret: bytes, ptag: str, canarie
         idx[rel] = {"ftag": ftag_of(secret, rel), "tok": fps["tok"], "ast": fps["ast"],
                     "units": [] if boiler else unit_fingerprints(text, p.suffix.lower()),
                     "shorts": [] if boiler else short_fingerprints(text, p.suffix.lower()),
+                    "lits": set() if boiler else literal_fingerprints(text, p.suffix.lower()),
                     "marked": bool(re.search(rf"\b{ptag}-[0-9a-f]{{8}}\b", text))}
     return idx
 
@@ -1963,7 +1998,7 @@ def cmd_mark(args):
             # also refresh entries from vaults made before function-level fingerprints (0.6.0)
             # and before short-function sequences (2.0.1)
             if ((o["tok"], o["ast"]) != (e["tok"], e["ast"]) or (e["units"] and not o.get("units"))
-                    or (e["shorts"] and not o.get("shorts"))):
+                    or (e["shorts"] and not o.get("shorts")) or (e["lits"] and not o.get("lits"))):
                 data["files"][rel] = e
                 updated += 1
     if new or updated or inc_changed:
@@ -2203,11 +2238,17 @@ def file_common(data: dict) -> dict[str, set[int]]:
 
 def _binom_tail(k: int, n: int, p: float) -> float:
     """P(X >= k) for X ~ Binomial(n, p): the chance of k or more of n fingerprints turning up at rate p."""
-    if p <= 0:
+    if k <= 0:
+        return 1.0
+    if k > n or p <= 0:
         return 0.0
     if p >= 1:
         return 1.0
-    return min(1.0, sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1)))
+    # in logs: a big n (a file with thousands of string lines) overflows math.comb as a float
+    lp, lq, ln = math.log(p), math.log1p(-p), math.lgamma(n + 1)
+    terms = [ln - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * lp + (n - i) * lq for i in range(k, n + 1)]
+    top = max(terms)
+    return min(1.0, math.exp(top) * sum(math.exp(t - top) for t in terms))
 
 
 def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -> dict | None:
@@ -2225,7 +2266,9 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     common = unit_common(data)
     fcommon = file_common(data)
     shared_by: dict[str, int] = {}
-    utoks = unit_tokens(text, ext) if not exempt and any(f.get("units") for f in data["files"].values()) else []
+    # Functions are checked even in a file marked generated: the header is one line anyone can paste above copied
+    # code, and your vault holds no generated code, so a whole function of yours inside one is still yours.
+    utoks = unit_tokens(text, ext) if any(f.get("units") for f in data["files"].values()) else []
     ufps = winnow(utoks, UNIT_K, 6)
     # Every k-gram of the suspect too, not only a winnowed sample: a short function has few fingerprints, and the
     # sample can miss some by where its windows fall even when the function is copied whole.
@@ -2235,6 +2278,10 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     slist = [u - scommon for f in data["files"].values() for u in f.get("shorts", [])] if sdense else []
     sall = set().union(*slist) if slist else set()
     shits = len(sall & sdense)
+    slits = literal_fingerprints(text, ext) if any(f.get("lits") for f in data["files"].values()) else set()
+    lcommon = lit_common(data) if slits else set()
+    lall = set().union(*(f.get("lits", set()) for f in data["files"].values())) - lcommon if slits else set()
+    lhits = len(lall & slits)
     struct = []
     # Chance correction: a huge suspect (a 9 MB amalgamation, a vendored SDK) holds a share of nearly every file's
     # common phrasing. The median share across all your files is what this suspect matches by being big; a copied
@@ -2293,6 +2340,16 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
                 h = len(u & sdense)
                 if h / len(u) >= SHORT_CONTAIN and _binom_tail(h // step, len(u) // step, srate) <= ualpha:
                     row["unit_short"] = row.get("unit_short", 0) + 1
+        # The text of its strings: lines of your messages, help text or templates, with the same chance test.
+        # A lead like one short function: it counts with them as one layer, so it raises nothing to Strong alone.
+        if slits and f.get("lits"):
+            lown = f["lits"] - lcommon
+            h = len(lown & slits)
+            if h >= LIT_MIN:
+                lrest = len(lall) - len(lown)
+                lrate = max(0, lhits - h) / lrest if lrest >= UNIT_RATE_MIN else 0.0
+                if _binom_tail(h, len(lown), lrate) <= ualpha:
+                    row["lits"] = h
         small = False
         for layer in ("tok", "ast"):
             orig = f[layer] - fcommon[layer]
@@ -2313,7 +2370,7 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
         row["score"] = min(row["tok"], row["ast"]) if small else max(row["tok"], row["ast"])
         if row.get("unit_short") and not row.get("unit_whole"):
             row["unit_whole"] = row["unit_short"]
-        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE or row.get("unit_whole"):
+        if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE or row.get("unit_whole") or row.get("lits"):
             struct.append(row)
     struct.sort(key=lambda r: (-r["score"], -r["unit_mass"], -r.get("unit_whole", 0)))
     # Canary constants only count in source code: data files (CSV, logs, ID lists, dumps) are full of
@@ -2351,7 +2408,8 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
     # Layers count per original: whole-file shape of one file and copied functions of another are two weak
     # leads, not one corroborated finding (a 9 MB amalgamation matched one file's shape and another's helper).
-    layers = max([(r["score"] >= thr["moderate"]) + (r["unit_mass"] >= UNIT_MODERATE or bool(r.get("unit_whole")))
+    layers = max([(r["score"] >= thr["moderate"])
+                  + (r["unit_mass"] >= UNIT_MODERATE or bool(r.get("unit_whole")) or bool(r.get("lits")))
                   for r in struct] or [0]) + bool(consts)
     if corroborated or full:
         grade = "definitive"
@@ -2401,6 +2459,10 @@ def describe(r: dict) -> list[str]:
             ev.append(f"structure matches `{s['original']}` (token {s['tok']:.0%}, AST {s['ast']:.0%})")
         if s.get("units"):
             ev.append(f"{s['units']} of {s['unit_total']} functions of `{s['original']}` copied")
+        elif s.get("unit_short"):
+            ev.append(f"{s['unit_short']} short function{'s' * (s['unit_short'] != 1)} of `{s['original']}` copied with small edits")
+        if s.get("lits"):
+            ev.append(f"{s['lits']} lines of text from the strings in `{s['original']}`")
     return ev
 
 
@@ -3774,6 +3836,8 @@ def assess_evidence(r: dict, data: dict) -> dict:
         detail = f"structure matches `{s['original']}` (token {s['tok']:.0%}, AST {s['ast']:.0%})"
         if s.get("units"):
             detail += f", {s['units']} of {s['unit_total']} functions"
+        if s.get("lits"):
+            detail += f", {s['lits']} lines of its string text"
         items.append({"kind": "structure", "weight": "strong" if strong else "weak", "bits": None, "detail": detail})
     if r.get("repo_reason"):
         items.append({"kind": "repository", "weight": "strong", "bits": None,
