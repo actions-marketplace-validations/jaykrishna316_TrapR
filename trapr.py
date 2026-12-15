@@ -193,7 +193,159 @@ def read(p: Path) -> str:
 
 
 # ============================================================================ token layer
+_JS_EXT = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"}
+_RX_AFTER = set("(,=:[!&|?{};+-*%<>~^")
+_RX_WORDS = {"return", "typeof", "case", "in", "of", "yield", "await", "void", "delete", "new", "throw", "else", "do"}
+_RS_CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'")
+_RS_RAW = re.compile(r'b?r(#*)"')
+_RS_RAW_AT = re.compile(r'(?<![\w])b?r#*"')
+_PLAIN = re.compile(r"[^/\"'`{}]*")
+_TAIL_WORD = re.compile(r"[\w$]+$")
+
+
+def _quoted_end(text: str, i: int, q: str, multiline: bool) -> int:
+    """Index just past the string that opens at i with quote q; escapes skip a character."""
+    if text.startswith(q * 3, i) and q != "`":                # Kotlin, Swift, Scala, Dart: """text"""
+        j = text.find(q * 3, i + 3)
+        return len(text) if j < 0 else j + 3
+    j, n = i + 1, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == q:
+            return j + 1
+        if c == "\n" and not multiline:
+            return j                                          # unterminated: the string stops at the line end
+        j += 1
+    return n
+
+
+def _template_end(text: str, j: int) -> tuple[int, bool]:
+    """From inside a JS template literal at j: index past its closing backtick, or past a `${` (and True)."""
+    n = len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "`":
+            return j + 1, False
+        if c == "$" and text.startswith("{", j + 1):
+            return j + 2, True
+        j += 1
+    return n, False
+
+
+def _regex_end(text: str, i: int) -> int:
+    """Index past a JS regex literal opening at i, or -1 if the `/` is division (no close on this line)."""
+    j, n, cls = i + 1, len(text), False
+    while j < n:
+        c = text[j]
+        if c == "\n":
+            return -1
+        if c == "\\":
+            j += 2
+            continue
+        if c == "[":
+            cls = True
+        elif c == "]":
+            cls = False
+        elif c == "/" and not cls:
+            j += 1
+            while j < n and text[j].isalpha():
+                j += 1
+            return j
+        j += 1
+    return -1
+
+
+def _xs(piece: str) -> str:
+    return re.sub(r"[^\n]", "x", piece)
+
+
+def _strip_slash_comments(text: str, ext: str, mask: bool = False) -> str:
+    """Comments out of a //-language file, read the way its compiler reads it: a `//` inside a string, a
+    template literal or a regex (`http://`, /^https?:\\/\\//) is text, and a quote inside a comment opens
+    nothing. Reading line by line cut those lines short and left braces unbalanced for the rest of the file.
+    With mask, every string, template and regex comes back as x's of the same length, for counting braces."""
+    js, rs = ext in _JS_EXT, ext == ".rs"
+    out, i, n = [], 0, len(text)
+    resume, depth, prev, word = [], 0, "", ""
+    while i < n:
+        c = text[i]
+        if c == "/" and text.startswith("/", i + 1):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c == "/" and text.startswith("*", i + 1):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(" " + "\n" * text.count("\n", i, j))
+            i = j
+            continue
+        if js and c == "/" and (prev in _RX_AFTER or prev == "" or word in _RX_WORDS):
+            j = _regex_end(text, i)
+            if j > 0:
+                out.append(_xs(text[i:j]) if mask else text[i:j])
+                i, prev, word = j, "x", ""
+                continue
+        if rs and c in "rb" and (m := _RS_RAW.match(text, i)) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            close = '"' + m.group(1)
+            j = text.find(close, m.end())
+            j = n if j < 0 else j + len(close)
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "x", ""
+            continue
+        if c == "'" and rs:
+            m = _RS_CHAR.match(text, i)
+            j = m.end() if m else i + 1                       # no closing quote: a lifetime, `'a`
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "x", ""
+            continue
+        if c in "\"'" or (c == "`" and ext == ".go"):
+            j = _quoted_end(text, i, c, multiline=c == "`" or rs)
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "x", ""
+            continue
+        if (c == "`" and js) or (c == "}" and resume and depth == resume[-1]):
+            if c == "}":
+                resume.pop()
+            j, opened = _template_end(text, i + 1)
+            if opened:
+                resume.append(depth)
+            out.append(_xs(text[i:j]) if mask else text[i:j])
+            i, prev, word = j, "{" if opened else "x", ""
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        # plain code up to the next character that can open or close something, in one step
+        m = _PLAIN.match(text, i + 1)
+        j = m.end() if m and not rs else i + 1
+        if rs and m:                                          # stop before a raw string's r or br
+            k = _RS_RAW_AT.search(text, i + 1, m.end() + 1)
+            j = k.start() if k else m.end()
+        chunk = text[i:j]
+        out.append(chunk)
+        tail = chunk.rstrip()
+        if tail:
+            last = tail[-1]
+            if last.isalnum() or last in "_$":
+                w = _TAIL_WORD.search(tail).group()
+                word = word + w if len(w) == len(tail) and prev and (prev.isalnum() or prev in "_$") else w
+            else:
+                word = ""
+            prev = last
+        i = j
+    return "".join(out)
+
+
 def strip_comments(text: str, ext: str) -> str:
+    if COMMENT.get(ext) == "//":
+        return _strip_slash_comments(text, ext)
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     if ext == ".py":
         text = re.sub(r'("""|\'\'\')(?:.|\n)*?\1', " ", text)
@@ -395,6 +547,23 @@ def _py_parse(text: str):
         return pyast.parse(text)
 
 
+def _sig_start(masked: str, i: int) -> int:
+    """Where the statement before the `{` at i starts: back to a `;`, `{` or `}` outside parentheses. Inside
+    them those are parameter types (`args: { a: string; b: number }`), not the end of the previous statement."""
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        c = masked[j]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            if depth == 0:
+                return j + 1
+            depth -= 1
+        elif depth == 0 and c in ";{}":
+            return j + 1
+    return 0
+
+
 def code_units(text: str, ext: str) -> list[str]:
     """Source of every function or method: Python via ast, brace languages by matching braces."""
     if ext == ".py":
@@ -409,11 +578,14 @@ def code_units(text: str, ext: str) -> list[str]:
     if ext not in BRACE_EXT:
         return []
     clean = strip_comments(text, ext)
-    masked = _STR_MASK.sub(lambda m: '"' + "x" * (len(m.group()) - 2) + '"', clean)
+    if COMMENT.get(ext) == "//":
+        masked = _strip_slash_comments(clean, ext, mask=True)
+    else:
+        masked = _STR_MASK.sub(lambda m: '"' + "x" * (len(m.group()) - 2) + '"', clean)
     out, stack = [], []
     for i, ch in enumerate(masked):
         if ch == "{":
-            j = max(masked.rfind(";", 0, i), masked.rfind("}", 0, i), masked.rfind("{", 0, i)) + 1
+            j = _sig_start(masked, i)
             sig = masked[j:i]
             is_fn = "(" in sig and ")" in sig and not _CONTROL.match(sig)
             stack.append(j if is_fn else None)
@@ -497,6 +669,9 @@ _SQ_TEXT = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rb", ".php", 
 _BT_TEXT = {".go", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 
 
+_PLAIN_WORD = re.compile(r"[(\"'`]?[A-Za-z][A-Za-z'-]*[.,:;!?)\"'`]*")
+
+
 def literal_fingerprints(text: str, ext: str) -> set[int]:
     """The text inside string literals, one hash per line of it. The other layers read every string as one
     token, so a copied help text, error message or embedded script shows only as its code around it."""
@@ -506,8 +681,11 @@ def literal_fingerprints(text: str, ext: str) -> set[int]:
         if t[0] not in quotes:
             continue
         for piece in re.split(r"\n|\\n", t[1:-1]):
-            line = " ".join(piece.split())
-            if len(line) >= LIT_CHARS and len(re.findall(r"[A-Za-z]{2,}", line)) >= 3:
+            words = piece.split()
+            line = " ".join(words)
+            # prose, not code kept in a string (a code generator's `payload.issues.push(iss);`): mostly plain words
+            plain = sum(bool(_PLAIN_WORD.fullmatch(w)) for w in words)
+            if len(line) >= LIT_CHARS and plain >= 3 and plain >= 0.6 * len(words):
                 out.add(int.from_bytes(hashlib.blake2b(line.encode(), digest_size=6).digest(), "big"))
     return out
 
@@ -1998,7 +2176,8 @@ def cmd_mark(args):
             # also refresh entries from vaults made before function-level fingerprints (0.6.0)
             # and before short-function sequences (2.0.1)
             if ((o["tok"], o["ast"]) != (e["tok"], e["ast"]) or (e["units"] and not o.get("units"))
-                    or (e["shorts"] and not o.get("shorts")) or (e["lits"] and not o.get("lits"))):
+                    or (e["shorts"] and not o.get("shorts")) or (e["lits"] and not o.get("lits"))
+                    or len(e["units"]) > len(o.get("units", []))):
                 data["files"][rel] = e
                 updated += 1
     if new or updated or inc_changed:

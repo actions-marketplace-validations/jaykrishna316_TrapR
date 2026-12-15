@@ -5,7 +5,7 @@
 """
 Accuracy loop fixes (2.0.1): Ruby functions, no-op padding, chance correction for huge files, interface stubs,
 the Strong rule for two copied functions, canaries that return floats, short functions copied whole, copies under
-a generated-file header, and the text in strings.
+a generated-file header, the text in strings, and comments read the way the compiler reads them.
 
 Run:  python3 tests/test_accuracy_loop.py
 """
@@ -295,6 +295,25 @@ gv = vault({"cli/usage.go": HELP, **GOFILL})
 check("strings: copied help text in other code is found", grade(SHAPE, ".go", gv) != "none", grade(SHAPE, ".go", gv))
 check("strings: three matching lines are not enough",
       grade(SHAPE.replace("Use --dry-run", "Pass --dry-run"), ".go", gv) == "none")
+
+# 10. comments read the way the compiler reads them: a // inside a string, template or regex is text
+check("comments: a URL in a template literal keeps its line",
+      "f();" in ts.strip_comments("return ok(`http://[${v}]`); // tail\nf();", ".ts"))
+check("comments: a regex with // keeps its braces",
+      ts.strip_comments("if (!/^https?:\\/\\//i.test(t)) { a(); } // x", ".ts").count("{") == 1)
+check("comments: a Rust lifetime opens no string",
+      ts.strip_comments("fn f<'a>(x: &'a str) {} // c\nfn g() {}", ".rs").strip().endswith("fn g() {}"))
+TSFN = '''export function datetime(args: { precision?: number | null; offset?: boolean; local?: boolean }) {
+  const time = timeSource({ precision: args.precision });
+  const opts = ["Z"];
+  if (args.local) opts.push("");
+  if (args.offset) opts.push(`([+-](?:[01]\\d|2[0-3]):[0-5]\\d)`);
+  const timeRegex = `${time}(?:${opts.join("|")})`;
+  return new RegExp(`^${dateSource}T(?:${timeRegex})$`);
+}
+'''
+check("functions: object types in the parameters still make a function",
+      any(u.lstrip().startswith("export function datetime") for u in ts.code_units(TSFN, ".ts")))
 
 n = sum(RESULTS)
 print(f"\n{n}/{len(RESULTS)} passed")
