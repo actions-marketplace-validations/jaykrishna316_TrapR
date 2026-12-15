@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jayakrishna Ichapurapu
+"""
+Accuracy loop fixes (2.0.1): Ruby functions, no-op padding, chance correction for huge files, interface stubs,
+the Strong rule for two copied functions, and canaries that return floats.
+
+Run:  python3 tests/test_accuracy_loop.py
+"""
+from __future__ import annotations
+
+import random
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
+import trapr as ts  # noqa: E402
+
+RESULTS = []
+
+
+def check(name, ok, detail=""):
+    RESULTS.append(ok)
+    print(("PASS " if ok else "FAIL ") + name + (f"  ({detail})" if detail and not ok else ""))
+
+
+def vault(files: dict) -> dict:
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        paths = []
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+            paths.append(root / rel)
+        return {"files": ts.build_index(root, paths, b"k" * 32, "deadbeef"), "ptag": "deadbeef", "canaries": {}}
+
+
+def grade(text, ext, data):
+    r = ts.scan_file(text, ext, data)
+    return r["grade"] if r else "none"
+
+
+RUBY = '''
+module Billing
+  class Ledger
+    def initialize(entries)
+      @entries = entries
+      @cache = {}
+    end
+
+    def balance_for(account, until_date)
+      key = [account, until_date]
+      return @cache[key] if @cache.key?(key)
+      total = 0
+      @entries.each do |e|
+        next unless e[:account] == account
+        next if e[:date] > until_date
+        total += e[:kind] == :credit ? e[:amount] : -e[:amount]
+      end
+      @cache[key] = total
+    end
+
+    def overdrawn(accounts, date, floor = 0)
+      accounts.select do |a|
+        b = balance_for(a, date)
+        b < floor && !@entries.any? { |e| e[:account] == a && e[:kind] == :waiver }
+      end.sort_by { |a| balance_for(a, date) }
+    end
+
+    def monthly(account, year)
+      (1..12).map do |m|
+        last = Date.new(year, m, -1)
+        [m, balance_for(account, last)]
+      end.to_h
+    end
+  end
+end
+'''
+
+# 1. Ruby methods are units
+units = ts.code_units(RUBY, ".rb")
+check("ruby: every def...end is a unit", len(units) == 4 and all(u.lstrip().startswith("def") for u in units), units)
+check("ruby: endless def and modifier if open nothing",
+      len(ts.code_units("def a = 1\ndef b(x)\n  return 1 if x\n  x.each do |y|\n    y\n  end\nend\n", ".rb")) == 1)
+data = vault({"lib/ledger.rb": RUBY})
+host = "\n".join(f"def helper_{i}(x)\n  x.to_s * {i}\nend\n" for i in range(30))
+pasted = host + "\n" + "\n".join(units[1:3]).replace("balance_for", "bal").replace("account", "acct")
+check("ruby: two pasted, renamed methods are found", grade(pasted, ".rb", data) in ("strong", "definitive"),
+      grade(pasted, ".rb", data))
+
+# 2. no-op padding is ignored
+JS = '''
+export function mergeIntervals(spans, gap) {
+  const ordered = spans.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out = [];
+  for (const [start, end] of ordered) {
+    if (out.length && start <= out[out.length - 1][1] + gap) {
+      const last = out[out.length - 1];
+      out[out.length - 1] = [last[0], Math.max(last[1], end)];
+    } else {
+      out.push([start, end]);
+    }
+  }
+  return out;
+}
+'''
+padded = "\n".join(l + (f"\n  void 0;\n  let unusedPad{i} = 7;" if l.rstrip().endswith(";") else "")
+                   for i, l in enumerate(JS.split("\n")))
+check("no-ops: padded copy fingerprints like the original",
+      ts.fingerprints(padded, ".js")["tok"] == ts.fingerprints(JS, ".js")["tok"])
+check("no-ops: a used variable set to a literal stays",
+      "let count = 0" in ts.strip_noops("  let count = 0;\n  count += 1;\n").replace(";", ""))
+check("no-ops: module constants stay", ts.strip_noops("TIMEOUT = 30\n") == "TIMEOUT = 30\n")
+
+# 3. binomial chance bound
+check("chance: tail is 0 at rate 0", ts._binom_tail(6, 8, 0.0) == 0.0)
+check("chance: tail grows with the rate", ts._binom_tail(6, 8, 0.01) < 1e-9 < ts._binom_tail(6, 8, 0.3))
+
+# 4. a huge file of other code does not make a copy of a small one Strong
+rng = random.Random(3)
+originals = {f"src/m{i}.py": "\n".join(
+    f"def f{i}_{j}(a, b):\n    x = a * {rng.randint(2, 99)} + b\n    for k in range({j + 2}):\n        x = (x ^ k) % {rng.randint(7, 97)}\n"
+    f"    if x > {j}:\n        return x - b\n    return x + a\n" for j in range(12)) for i in range(8)}
+originals["src/intervals.py"] = """
+def merge_intervals(spans, gap=0):
+    ordered = sorted(spans, key=lambda s: (s[0], s[1]))
+    out = []
+    for start, end in ordered:
+        if out and start <= out[-1][1] + gap:
+            last_start, last_end = out[-1]
+            out[-1] = (last_start, max(last_end, end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def window_stats(values, size):
+    if size <= 0 or size > len(values):
+        raise ValueError("bad window")
+    total = sum(values[:size])
+    best = worst = total
+    for i in range(size, len(values)):
+        total += values[i] - values[i - size]
+        best, worst = max(best, total), min(worst, total)
+    return best / size, worst / size
+"""
+data = vault(originals)
+big = "\n".join(f"def g{n}(a, b):\n    x = a * {rng.randint(2, 99)} + b\n    for k in range({n % 9 + 2}):\n        x = (x ^ k) % {rng.randint(7, 97)}\n"
+                f"    if x > {n % 7}:\n        return x - b\n    return x + a\n" for n in range(3000))
+check("chance: 3,000 look-alike functions are not Strong", grade(big, ".py", data) not in ("strong", "definitive"),
+      grade(big, ".py", data))
+check("chance: a real copy is still found", grade(originals["src/intervals.py"], ".py", data) in ("strong", "definitive"))
+
+# 5. interface stubs don't make a match
+GO = '''package doc
+
+import "strings"
+
+func hasSeeAlso(cmd *Command) bool {
+	if cmd.HasParent() {
+		return true
+	}
+	for _, c := range cmd.Commands() {
+		if !c.IsAvailableCommand() || c.IsAdditionalHelpTopicCommand() {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func forceMultiLine(s string) string {
+	if len(s) > 60 && !strings.Contains(s, "\\n") {
+		s += "\\n"
+	}
+	return s
+}
+
+type byName []*Command
+
+func (s byName) Len() int           { return len(s) }
+func (s byName) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
+func (s byName) Less(i, j int) bool { return s[i].Name() < s[j].Name() }
+'''
+data = vault({"doc/util.go": GO})
+OTHER = '''package table
+
+import "sort"
+
+type entry struct {
+	key   string
+	value int
+}
+
+type byKey []entry
+
+func (s byKey) Len() int           { return len(s) }
+func (s byKey) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
+func (s byKey) Less(i, j int) bool { return s[i].key < s[j].key }
+
+func build(m map[string]int) []entry {
+	out := make([]entry, 0, len(m))
+	for k, v := range m {
+		out = append(out, entry{k, v})
+	}
+	sort.Sort(byKey(out))
+	return out
+}
+
+func total(es []entry) (n int) {
+	for _, e := range es {
+		n += e.value * 3
+	}
+	return n
+}
+'''
+check("stubs: sharing Len/Swap/Less is not a match", grade(OTHER, ".go", data) == "none", grade(OTHER, ".go", data))
+check("stubs: a copy of the file still is", grade(GO.replace("byName", "sortedCmds"), ".go", data) != "none")
+
+# 6. a canary returning a float is not a crash
+check("canary: float outputs are no modulus", ts._smallest_modulus([30, 41], [1.5, 2.0]) is None)
+
+n = sum(RESULTS)
+print(f"\n{n}/{len(RESULTS)} passed")
+sys.exit(0 if n == len(RESULTS) else 1)

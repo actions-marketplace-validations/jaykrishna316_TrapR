@@ -2124,10 +2124,12 @@ jobs:
 GRADES = ["definitive", "strong", "moderate"]
 MIN_FP = 15       # originals with fewer fingerprints than this are skipped structurally
 MIN_SHARED = 10   # a structural match needs at least this many shared fingerprints
+FILE_MASS_STRONG = 64   # fingerprints above chance from one original that make a Moderate share Strong
 SMALL_FP = 40     # originals with fewer fingerprints than this need the token and AST layers to agree
 FILE_COMMON = 4   # a token/AST fingerprint found in this many of your own files is boilerplate, not evidence
 
 
+IDIOM_SHARE = 0.5   # ... and they are only stubs when they are at most this share of the suspect
 IDIOM_TOKENS = 24   # a function this short (`Len() int { return len(s) }`, a getter, a trait stub) is an idiom
 
 
@@ -2143,7 +2145,9 @@ def idiom_fps(text: str, ext: str, fps: dict[str, set[int]]) -> dict[str, set[in
     for u in units:
         stripped = stripped.replace(u, "\n" * u.count("\n"), 1)
     rest = fingerprints(stripped, ext)
-    return {layer: fps[layer] - rest[layer] for layer in ("tok", "ast")}
+    out = {layer: fps[layer] - rest[layer] for layer in ("tok", "ast")}
+    # A file made mostly of short functions (a wrapper API) is its own content, not a few stubs in real code.
+    return {layer: (v if len(v) <= IDIOM_SHARE * len(fps[layer]) else set()) for layer, v in out.items()}
 
 
 def file_common(data: dict) -> dict[str, set[int]]:
@@ -2225,6 +2229,7 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
             if shared >= min_shared:        # evidence floor: a few boilerplate lines aren't a copy
                 b = base[layer]
                 row[layer] = round(max(0.0, (shared / len(orig) - b) / (1 - b)), 3)
+                row["mass"] = max(row.get("mass", 0), round(row[layer] * len(orig)))
                 row["shared"] = max(row["shared"], shared)
         # A small original (a constants table, a short helper module) shares its few fingerprints with much
         # unrelated code in one layer or the other; only a copy matches both. The layers must agree.
@@ -2259,6 +2264,9 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     uncorroborated = [m for m in markers_known if m not in corroborated]
     top = struct[0]["score"] if struct else 0
     units_strong = any(r["unit_mass"] >= thr["unit_strong"] and r["units"] >= 2 for r in struct)
+    # Half of a big file is under the Strong share but is a lot of copied code: 64+ fingerprints above chance
+    # from one original, at a Moderate share. Unrelated files peak at 34 (11,284 files, Dec 2026).
+    units_strong = units_strong or any(r["score"] >= thr["moderate"] and r.get("mass", 0) >= FILE_MASS_STRONG for r in struct)
     # Moderate evidence from two different layers (whole-file shape, copied functions, a canary constant) counts as
     # strong. Each layer alone flagged none of 4,700+ unrelated real files (tests/benchmark.py and the calibration
     # in CHANGELOG 0.6.0). The layers aren't fully independent, but this only upgrades files already flagged.
