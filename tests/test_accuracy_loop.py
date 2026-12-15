@@ -4,7 +4,7 @@
 # SPDX-FileCopyrightText: 2026 Jayakrishna Ichapurapu
 """
 Accuracy loop fixes (2.0.1): Ruby functions, no-op padding, chance correction for huge files, interface stubs,
-the Strong rule for two copied functions, and canaries that return floats.
+the Strong rule for two copied functions, canaries that return floats, and short functions copied whole.
 
 Run:  python3 tests/test_accuracy_loop.py
 """
@@ -222,6 +222,38 @@ check("stubs: a copy of the file still is", grade(GO.replace("byName", "sortedCm
 
 # 6. a canary returning a float is not a crash
 check("canary: float outputs are no modulus", ts._smallest_modulus([30, 41], [1.5, 2.0]) is None)
+
+# 7. a short function copied whole and renamed (BigCloneEval's smallest clones: 6 lines, 50 tokens)
+SHA = '''public class Digests {
+    public static String sha1(String text) throws NoSuchAlgorithmException, UnsupportedEncodingException {
+        MessageDigest md;
+        md = MessageDigest.getInstance("SHA-1");
+        byte[] sha1hash = new byte[40];
+        md.update(text.getBytes("iso-8859-1"), 0, text.length());
+        sha1hash = md.digest();
+        return convertToHex(sha1hash);
+    }
+}
+'''
+COPY = SHA.replace("sha1(", "generate(").replace("sha1hash", "out").replace("Digests", "Util")
+rng = random.Random(3)
+filler = {f"F{i}.java": "public class F%d {\n%s\n}\n" % (i, "\n".join(
+    "    int m%d(int a, int b) { int c = a * %d; for (int i = 0; i < b; i++) { c += i ^ %d; } return c - %d; }"
+    % (j, rng.randrange(99), rng.randrange(99), rng.randrange(99)) for j in range(4))) for i in range(30)}
+check("small copy: found in a one-file vault", grade(COPY, ".java", vault({"Digests.java": SHA})) != "none")
+check("small copy: found among 30 other files", grade(COPY, ".java", vault({"Digests.java": SHA, **filler})) != "none")
+OTHERJ = '''public class Store {
+    public static void save(File dir, String name, byte[] data) throws IOException {
+        File out = new File(dir, name + ".bin");
+        try (FileOutputStream fos = new FileOutputStream(out)) {
+            fos.write(data, 0, data.length);
+            fos.flush();
+        }
+        Log.info("saved " + out.getPath());
+    }
+}
+'''
+check("small copy: an unrelated short function is not", grade(OTHERJ, ".java", vault({"Digests.java": SHA, **filler})) == "none")
 
 n = sum(RESULTS)
 print(f"\n{n}/{len(RESULTS)} passed")

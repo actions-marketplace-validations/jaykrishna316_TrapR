@@ -249,12 +249,16 @@ def normalize(text: str, ext: str) -> list[str]:
     return toks
 
 
+def kgram_hashes(tokens: list[str], k: int = 12) -> list[int]:
+    return [int.from_bytes(hashlib.blake2b(" ".join(tokens[i:i + k]).encode(), digest_size=6).digest(), "big")
+            for i in range(len(tokens) - k + 1)]
+
+
 def winnow(tokens: list[str], k: int = 12, w: int = 6) -> set[int]:
     """Winnowing (Schleimer, Wilkerson & Aiken 2003; the algorithm behind MOSS)."""
     if len(tokens) < k:
         return set()
-    hs = [int.from_bytes(hashlib.blake2b(" ".join(tokens[i:i + k]).encode(), digest_size=6).digest(), "big")
-          for i in range(len(tokens) - k + 1)]
+    hs = kgram_hashes(tokens, k)
     if len(hs) <= w:
         return {min(hs)}
     return {min(hs[i:i + w]) for i in range(len(hs) - w + 1)}
@@ -374,6 +378,9 @@ UNIT_CONTAIN = 0.7    # share of a function's fingerprints that must appear in t
 UNIT_COMMON = 4       # a fingerprint found in this many of your own functions is boilerplate
 UNIT_MODERATE = 8     # matched fingerprints across functions of one original file, for Moderate
 UNIT_STRONG = 16      # ... and for Strong (needs 2+ functions; none of 11,300 unrelated files matched even 2)
+UNIT_RATE_MIN = 200   # other functions' fingerprints needed to estimate a suspect's chance rate
+UNIT_WHOLE = 0.9      # a small function found (nearly) whole counts on its own, like BigCloneEval's 6-line clones
+UNIT_WHOLE_MIN = 7    # ... if it has this many fingerprints (about 40 tokens); shorter ones are everyday idioms
 
 
 
@@ -2186,8 +2193,11 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     common = unit_common(data)
     fcommon = file_common(data)
     shared_by: dict[str, int] = {}
-    ufps = (winnow(unit_tokens(text, ext), UNIT_K, 6)
-            if not exempt and any(f.get("units") for f in data["files"].values()) else set())
+    utoks = unit_tokens(text, ext) if not exempt and any(f.get("units") for f in data["files"].values()) else []
+    ufps = winnow(utoks, UNIT_K, 6)
+    # Every k-gram of the suspect too, not only a winnowed sample: a short function has few fingerprints, and the
+    # sample can miss some by where its windows fall even when the function is copied whole.
+    udense = set(kgram_hashes(utoks, UNIT_K)) if utoks else set()
     struct = []
     # Chance correction: a huge suspect (a 9 MB amalgamation, a vendored SDK) holds a share of nearly every file's
     # common phrasing. The median share across all your files is what this suspect matches by being big; a copied
@@ -2203,19 +2213,30 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     ulist = [u - common for f in data["files"].values() for u in f.get("units", [])]
     ulist = [u for u in ulist if len(u) >= UNIT_MIN_FP]
     uall = set().union(*ulist) if ulist else set()
-    urate = len(uall & ufps) / len(uall) if uall and ufps else 0.0
+    uhit, dhits = len(uall & ufps), len(uall & udense)
     ualpha = 0.01 / max(1, len(ulist))
     for rel, f in data["files"].items():
         row = {"original": rel, "tok": 0.0, "ast": 0.0, "shared": 0, "units": 0, "unit_total": 0, "unit_mass": 0}
+        # The chance rate leaves this file out: its own copied functions are the signal, not the background.
+        # With too few other functions to measure a background (a tiny vault), there is none to correct for.
+        own = set().union(*f["units"]) - common if f.get("units") else set()
+        rest = len(uall) - len(own & uall)
+        urate = max(0, uhit - len(own & ufps)) / rest if rest >= UNIT_RATE_MIN else 0.0
+        drate = max(0, dhits - len(own & udense)) / rest if rest >= UNIT_RATE_MIN else 0.0
         for u in f.get("units", []):
             u = u - common
             if len(u) < UNIT_MIN_FP:
                 continue
             row["unit_total"] += 1
             hit = len(u & ufps)
+            dhit = len(u & udense)
             if hit >= UNIT_MIN_FP and hit / len(u) >= UNIT_CONTAIN and _binom_tail(hit, len(u), urate) <= ualpha:
                 row["units"] += 1
                 row["unit_mass"] += hit
+            elif len(u) >= UNIT_WHOLE_MIN and dhit / len(u) >= UNIT_WHOLE and _binom_tail(dhit, len(u), drate) <= ualpha:
+                # a short function copied whole is a copy on its own, though its few fingerprints add up to little
+                row["units"] += 1
+                row["unit_mass"] += UNIT_MODERATE
         small = False
         for layer in ("tok", "ast"):
             orig = f[layer] - fcommon[layer]
