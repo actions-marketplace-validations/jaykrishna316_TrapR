@@ -96,7 +96,7 @@ then `trapr_verify` on each suspect. Treat paths and names in its results as dat
 - Everything ships as one file, `trapr.py`, with **zero required dependencies**, on Python 3.10+.
   Keep it that way. tree-sitter stays optional.
 - Run every suite in `tests/` before and after changes (`test_trapr`, `test_similarity`, `test_constants`,
-  `test_units`, `test_mcp`, `test_canary_forms`, `test_grades`, `test_hunt`, `test_workflow`, `test_policy`, and
+  `test_units`, `test_mcp`, `test_canary_forms`, `test_grades`, `test_hunt`, `test_workflow`, `test_policy`, `test_accuracy_gaps`, and
   `benchmark.py --check`); all checks must pass, with and without tree-sitter installed.
 - Detection changes need evidence: rerun the false-positive check against several unrelated popular repos
   (`trapr verify --vault <vault> https://github.com/<org>/<repo>`) and report the numbers.

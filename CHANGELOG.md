@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+Fixes from an independent end-to-end test of 2.0.0 (real code, AI rewrites, ports, and a live template run).
+
+**Detection**
+- **Canaries in files with `from __future__` imports are run again.** The sandbox wrapped the future import in
+  try/except, which is a SyntaxError, so no canary in such a file was ever checked (Definitive fell to Strong or
+  Lead). Protect itself places canaries in these files. Measured: 23 of 23 such host files Definitive, was 1 of 23.
+- **A log line added inside a canary no longer hides it.** A name whose setup the sandbox drops (a logger, a metrics
+  client) now stands in as an inert object, so `log.debug(...)` in a copied canary keeps it Definitive.
+- **Constants are read in every spelling:** digit separators (`0x2b4c_ffdf`, `1_161_653_435`) and type suffixes
+  (`123L`, `0xffu32`, `12_u64`, `99n`). Rust ports were missed entirely and Java ports partly.
+- **A canary with three matching constants is Strong.** Only exactly two counted, so mixer canaries ported to Go,
+  Java or Rust stayed Lead. Go, Java and Rust ports: 9 of 9 Strong, was 3 of 9.
+- **TypeScript canaries that use module constants run.** TypeScript now goes through tree-sitter's TypeScript
+  grammar when it is installed, and without it the fallback keeps numeric module constants and expression-bodied
+  arrow functions. TypeScript ports: 3 of 3 Definitive, was 0 of 3.
+
+**False suspects**
+- **Generated files and re-export modules get no fingerprints**, on the vault side and the suspect side: files whose
+  opening comment says they are generated (version files, protobuf output) and Python modules that only import and
+  set `__all__` or `__version__`. Every project built with the same tool or layout has a near-identical one; a live
+  hunt raised a generated `_version.py` as Strong and a test file matching an `__init__.py` as a Lead. Markers and
+  canaries in these files work as before. Constants tables are still fingerprinted.
+
+**Hunt and health check**
+- Registry suspects link to their registry page (PyPI, npm, crates.io) instead of a broken GitHub address.
+- When the token can't read Actions, the health check says it couldn't check the sync or hunt, instead of saying
+  they don't run.
+
 ## 2.0.0 (2026-12-14)
 
 ModelScope Phase 1 from the TrapR 2.0 PRD, plus evidence confidence, a provenance graph and AI exposure history.

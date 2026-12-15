@@ -364,6 +364,10 @@ and the build fails if accuracy drops below the recorded floor.
 | Pasted one function, renamed, into another module | 50% | **100%** |
 | **Unrelated code flagged** | 0 of 58 | **0 of 58** |
 
+"Caught" here includes 🟡 Moderate, a lead to review. In the benchmark the pasted single function is each module's
+largest. On real code, one renamed function pasted alone is a lead about half the time and rarely 🟠 Strong; three
+functions are Strong about half the time and a lead or better nearly always.
+
 On real code, the function layer was also checked against **4,700+ files from 23 unrelated open-source projects**
 (Python, JavaScript and Java, including other rate limiters and circuit breakers), with Neo and Braxis as the
 protected projects and against each other: **no false positives**. Five of those projects were held out until the
@@ -448,7 +452,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 - **Markers are visible.** A careful copier strips them, which is why the canary and structural layers exist. A
   marker quoted without any of its file's code (in an issue, a notice) is Strong, not Definitive.
 - **Canary behavior is checked in Python, JavaScript and TypeScript only.** A port to Go, Java, Rust or C# is still
-  caught by its constants (Strong) but not run; running those safely needs a sandboxed toolchain per language.
+  caught by its constants (Strong, in any spelling: `0x2b4c_ffdf`, `123L`, `12_u64`) but not run; running those
+  safely needs a sandboxed toolchain per language. A checksum canary has one constant, so its port is a lead.
 - **A full reimplementation of non-canary code can get below the threshold.** Structural matching catches lazy and medium-effort disguise. The canary catches anything short of replacing the algorithm.
 - **Very short copied functions aren't evidence.** A function needs enough distinctive code to tell it apart from
   coincidence; one copied single function is caught about half the time on real code. Vaults made before 0.6.0 gain
