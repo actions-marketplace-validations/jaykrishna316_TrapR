@@ -378,6 +378,10 @@ UNIT_CONTAIN = 0.7    # share of a function's fingerprints that must appear in t
 UNIT_COMMON = 4       # a fingerprint found in this many of your own functions is boilerplate
 UNIT_MODERATE = 8     # matched fingerprints across functions of one original file, for Moderate
 UNIT_STRONG = 16      # ... and for Strong (needs 2+ functions; none of 11,300 unrelated files matched even 2)
+SHORT_K = 8           # short functions also keep every 8-token sequence: a small edit spoils fewer of them
+SHORT_TOKENS = (40, 160)   # function size (tokens) that gets them; longer ones have enough 12-token fingerprints
+SHORT_DISTINCT = 0.8  # share of a short function's sequences that must be distinct (not a repeated line pattern)
+SHORT_CONTAIN = 0.7   # share of those sequences a rewritten short function keeps (GPTCloneBench: 90%+ of copies)
 UNIT_RATE_MIN = 200   # other functions' fingerprints needed to estimate a suspect's chance rate
 UNIT_WHOLE = 0.7      # a small function found (nearly) whole counts on its own, like BigCloneEval's 6-line clones
 UNIT_WHOLE_MIN = 7    # ... if it has this many fingerprints (about 40 tokens); shorter ones are everyday idioms
@@ -464,6 +468,29 @@ def unit_fingerprints(text: str, ext: str) -> list[set[int]]:
         if len(u) >= UNIT_MIN_FP:
             out.append(u)
     return out
+
+
+def short_fingerprints(text: str, ext: str) -> list[set[int]]:
+    out = []
+    for seg in code_units(text, ext):
+        raw = normalize(seg, ext)
+        if not raw or sum(t in UNIT_DATA for t in raw) / len(raw) > UNIT_MAX_DATA:
+            continue
+        toks = [t for t in raw if t not in UNIT_DROP]
+        if SHORT_TOKENS[0] <= len(toks) <= SHORT_TOKENS[1]:
+            grams = kgram_hashes(toks, SHORT_K)
+            # A run of look-alike lines (an import block, field-by-field setup) repeats its sequences; it matches
+            # any other such run, so it is no evidence.
+            if len(set(grams)) >= SHORT_DISTINCT * len(grams):
+                out.append(set(grams))
+    return out
+
+
+def short_common(data: dict) -> set[int]:
+    if "_scommon" not in data:
+        c = Counter(fp for f in data["files"].values() for u in f.get("shorts", []) for fp in u)
+        data["_scommon"] = {fp for fp, n in c.items() if n >= UNIT_COMMON}
+    return data["_scommon"]
 
 
 def unit_common(data: dict) -> set[int]:
@@ -1417,6 +1444,7 @@ def load_vault(path: str | Path) -> dict:
     for f in data["files"].values():
         f["tok"], f["ast"] = unpack(f["tok"]), unpack(f["ast"])
         f["units"] = [unpack(u) for u in f.get("units", [])]
+        f["shorts"] = [unpack(u) for u in f.get("shorts", [])]
     return data
 
 
@@ -1601,7 +1629,8 @@ def write_vault(path: Path, data: dict) -> None:
 
 def serializable(data: dict) -> dict:
     out = {k: v for k, v in data.items() if not k.startswith("_")}   # caches and run-time policy stay out
-    out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])]}
+    out["files"] = {k: {**v, "tok": pack(v["tok"]), "ast": pack(v["ast"]), "units": [pack(u) for u in v.get("units", [])],
+                        "shorts": [pack(u) for u in v.get("shorts", [])]}
                     for k, v in data["files"].items()}
     return out
 
@@ -1739,6 +1768,7 @@ def build_index(root: Path, files: list[Path], secret: bytes, ptag: str, canarie
         fps = fingerprints(text, p.suffix.lower()) if not boiler else {"tok": set(), "ast": set()}
         idx[rel] = {"ftag": ftag_of(secret, rel), "tok": fps["tok"], "ast": fps["ast"],
                     "units": [] if boiler else unit_fingerprints(text, p.suffix.lower()),
+                    "shorts": [] if boiler else short_fingerprints(text, p.suffix.lower()),
                     "marked": bool(re.search(rf"\b{ptag}-[0-9a-f]{{8}}\b", text))}
     return idx
 
@@ -1931,7 +1961,9 @@ def cmd_mark(args):
         for rel, e in idx.items():
             o = data["files"][rel]
             # also refresh entries from vaults made before function-level fingerprints (0.6.0)
-            if (o["tok"], o["ast"]) != (e["tok"], e["ast"]) or (e["units"] and not o.get("units")):
+            # and before short-function sequences (2.0.1)
+            if ((o["tok"], o["ast"]) != (e["tok"], e["ast"]) or (e["units"] and not o.get("units"))
+                    or (e["shorts"] and not o.get("shorts"))):
                 data["files"][rel] = e
                 updated += 1
     if new or updated or inc_changed:
@@ -2198,6 +2230,11 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
     # Every k-gram of the suspect too, not only a winnowed sample: a short function has few fingerprints, and the
     # sample can miss some by where its windows fall even when the function is copied whole.
     udense = set(kgram_hashes(utoks, UNIT_K)) if utoks else set()
+    sdense = set(kgram_hashes(utoks, SHORT_K)) if utoks and any(f.get("shorts") for f in data["files"].values()) else set()
+    scommon = short_common(data) if sdense else set()
+    slist = [u - scommon for f in data["files"].values() for u in f.get("shorts", [])] if sdense else []
+    sall = set().union(*slist) if slist else set()
+    shits = len(sall & sdense)
     struct = []
     # Chance correction: a huge suspect (a 9 MB amalgamation, a vendored SDK) holds a share of nearly every file's
     # common phrasing. The median share across all your files is what this suspect matches by being big; a copied
@@ -2242,6 +2279,20 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
             elif whole:
                 row["units"] += 1
                 row["unit_whole"] = row.get("unit_whole", 0) + 1
+        # Short functions rewritten a little: their 8-token sequences, with the same chance test. Overlapping
+        # sequences fall together, so the test counts one per SHORT_K of them. Moderate only, like the above.
+        if sdense and f.get("shorts"):
+            sown = set().union(*f["shorts"]) - scommon
+            srest = len(sall) - len(sown & sall)
+            srate = max(0, shits - len(sown & sdense)) / srest if srest >= UNIT_RATE_MIN else 0.0
+            step = SHORT_K
+            for u in f["shorts"]:
+                u = u - scommon
+                if len(u) < 2 * SHORT_K:
+                    continue
+                h = len(u & sdense)
+                if h / len(u) >= SHORT_CONTAIN and _binom_tail(h // step, len(u) // step, srate) <= ualpha:
+                    row["unit_short"] = row.get("unit_short", 0) + 1
         small = False
         for layer in ("tok", "ast"):
             orig = f[layer] - fcommon[layer]
@@ -2260,6 +2311,8 @@ def scan_file(text: str, ext: str, data: dict, min_score: float | None = None) -
         # A small original (a constants table, a short helper module) shares its few fingerprints with much
         # unrelated code in one layer or the other; only a copy matches both. The layers must agree.
         row["score"] = min(row["tok"], row["ast"]) if small else max(row["tok"], row["ast"])
+        if row.get("unit_short") and not row.get("unit_whole"):
+            row["unit_whole"] = row["unit_short"]
         if row["score"] >= min_score or row["unit_mass"] >= UNIT_MODERATE or row.get("unit_whole"):
             struct.append(row)
     struct.sort(key=lambda r: (-r["score"], -r["unit_mass"], -r.get("unit_whole", 0)))

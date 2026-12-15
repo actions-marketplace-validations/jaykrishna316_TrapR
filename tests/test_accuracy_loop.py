@@ -244,6 +244,11 @@ check("small copy: found in a one-file vault", grade(COPY, ".java", vault({"Dige
 check("small copy: found among 30 other files", grade(COPY, ".java", vault({"Digests.java": SHA, **filler})) != "none")
 check("small copy: one short function is a lead, not Strong",
       grade(COPY, ".java", vault({"Digests.java": SHA, **filler})) == "moderate")
+EDITED = COPY.replace('MessageDigest md;\n        md = MessageDigest.getInstance("SHA-1");',
+                      'MessageDigest md = MessageDigest.getInstance("SHA-1");')   # declaration merged
+check("small copy: found after a small edit too", grade(EDITED, ".java", vault({"Digests.java": SHA, **filler})) != "none",
+      grade(EDITED, ".java", vault({"Digests.java": SHA, **filler})))
+
 OTHERJ = '''public class Store {
     public static void save(File dir, String name, byte[] data) throws IOException {
         File out = new File(dir, name + ".bin");

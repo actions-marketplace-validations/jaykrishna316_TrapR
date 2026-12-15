@@ -57,7 +57,9 @@ NEGATIVES = ["argparse", "csv", "gettext", "glob", "gzip", "hmac", "imaplib", "i
 SMALL = ["token", "bisect", "stat", "opcode", "abc", "codeop", "nturl2path", "numbers"]
 # Standard-library modules that really share code with a small original, so a match is not a false positive.
 # CPython 3.14.10 gave urllib.request the same file-system encoding code as nturl2path.
-SHARES_CODE = {"urllib/request": "nturl2path"}
+# modules that really share code with another: urllib.request holds nturl2path's helpers; _py_abc is the
+# pure-Python twin of abc and keeps its _dump_registry function line for line
+SHARES_CODE = {"urllib/request": "nturl2path", "_py_abc": "abc"}
 JS_ORIGINALS = ["audit", "cache", "config", "diff", "doctor", "outdated", "profile", "publish"]
 DISGUISES = ["stripped", "renamed", "reordered", "partial", "single"]
 FLOOR = HERE / "tests" / "benchmark_floor.json"
