@@ -38,6 +38,7 @@ jobs:
           python tests/test_modelscope.py
           python tests/test_provenance.py
           python tests/test_protect.py
+          python tests/test_accuracy_gaps.py
           python tests/benchmark.py --check
       - name: Package installs and runs
         run: |
