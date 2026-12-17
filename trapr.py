@@ -1679,6 +1679,9 @@ def load_vault(path: str | Path) -> dict:
         f["shorts"] = [unpack(u) for u in f.get("shorts", [])]
         f["lits"] = unpack(f.get("lits", ""))
         f["tmpl"] = unpack(f.get("tmpl", ""))
+    if data.get("ast_engine") == "tree-sitter" and not HAVE_TS:
+        print(f"⚠ {Path(path).name} was made with tree-sitter, which isn't installed here, so the AST layer scores lower. "
+              'Run `pip install tree-sitter "tree-sitter-language-pack<2"` for full accuracy.', file=sys.stderr)
     return data
 
 

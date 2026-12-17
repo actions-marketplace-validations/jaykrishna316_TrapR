@@ -5,6 +5,8 @@
 - **Canaries in src-layout projects ship with the package.** When protect adds a new helper file for a canary in a
   `src/<package>/` project, it now goes inside the package (`src/mypkg/hashing.py`), not loose in `src/`, where it
   wasn't packaged and the suggested import didn't work.
+- **A warning when tree-sitter is missing.** A vault made with tree-sitter and checked on a machine without it used to
+  score the AST layer lower without saying so. Now every command says so and how to install it.
 
 ## 2.0.1 (2026-12-15)
 
