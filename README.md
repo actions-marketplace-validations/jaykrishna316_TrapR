@@ -151,10 +151,24 @@ others still run.
 [`examples/vaults-repo`](examples/vaults-repo/.github/workflows/trapr-hunt.yml):
 
 ```yaml
-- uses: jaykrishna316/TrapR@v2.0.1
-  with:
-    vaults: "vaults/*.trapr-vault.md"
-    search-token: ${{ secrets.TRAPR_SEARCH_TOKEN }}   # fine-grained PAT, public read
+# .github/workflows/trapr-hunt.yml in your PRIVATE vaults repo
+name: trapr hunt
+on:
+  schedule:
+    - cron: "17 14 * * 0"   # Sundays 14:17 UTC
+  workflow_dispatch:
+permissions:
+  contents: write   # commits the findings ledger
+  issues: write     # opens one issue per new suspect
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jaykrishna316/TrapR@v2.0.1
+        with:
+          vaults: "vaults/*.trapr-vault.md"
+          search-token: ${{ secrets.TRAPR_TOKEN }}   # fine-grained PAT; public read is enough
 ```
 
 On your schedule (the example runs every Sunday) it hunts with **every vault in the repo**, so a new project is
