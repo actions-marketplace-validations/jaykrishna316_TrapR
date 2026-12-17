@@ -1,10 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Canaries in src-layout projects ship with the package.** When protect adds a new helper file for a canary in a
+  `src/<package>/` project, it now goes inside the package (`src/mypkg/hashing.py`), not loose in `src/`, where it
+  wasn't packaged and the suggested import didn't work.
+
 ## 2.0.1 (2026-12-15)
 
 Fixes from an independent end-to-end test of 2.0.0 (real code, AI rewrites, ports, and a live template run), then
-eight rounds of accuracy work measured on real projects in seven languages, 11,284 unrelated files, BigCloneBench
-and GPTCloneBench.
+eight rounds of accuracy work measured on real projects in seven languages, 11,284 unrelated files and
+BigCloneBench.
 
 **Accuracy loop**
 - **Partial copies.** Ruby methods are matched one by one. Statements that do nothing (`void 0`, `pass`, `_ = 0`,

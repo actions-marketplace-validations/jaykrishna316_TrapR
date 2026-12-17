@@ -1926,7 +1926,14 @@ def choose_canary_target(root: Path, files: list[Path], lang: str, override: str
     if not counts:
         return root / f"hashing{ext}"
     named = [d for d in counts if d.lower().replace("-", "_") == root.name.lower().replace("-", "_")]
-    return root / (named[0] if named else counts.most_common(1)[0][0]) / f"hashing{ext}"
+    top = named[0] if named else counts.most_common(1)[0][0]
+    if top in ("src", "lib"):
+        # src layout: put the helper inside the package (src/<pkg>/), so it ships and imports like the rest
+        inner = Counter(p.relative_to(root / top).parts[0] for p in cands
+                        if len(p.relative_to(root).parts) > 2 and p.relative_to(root).parts[0] == top)
+        if inner:
+            return root / top / inner.most_common(1)[0][0] / f"hashing{ext}"
+    return root / top / f"hashing{ext}"
 
 
 def choose_canary_targets(root: Path, files: list[Path], lang: str, n: int, override: str | None) -> list[Path]:
