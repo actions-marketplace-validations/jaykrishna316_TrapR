@@ -579,6 +579,15 @@ def main() -> int:
     checks.append((f"all {n_checked} canary kind × style variants behave identically", bad == 0))
     labels = {ts.MARKER_LABELS[os.urandom(32)[-2] % len(ts.MARKER_LABELS)] for _ in range(50)}
     checks.append(("marker label varies per project", len(labels) > 3))
+    # src layout: a new canary helper goes inside the package, not loose in src/
+    lay = Path(tmp) / "srclayout"
+    for rel in ("src/mypkg/__init__.py", "src/mypkg/core.py", "src/mypkg/io.py", "tests/test_core.py"):
+        (lay / rel).parent.mkdir(parents=True, exist_ok=True)
+        (lay / rel).write_text("def f(x):\n    return x\n")
+    lay_files = sorted(lay.rglob("*.py"))
+    target = ts.choose_canary_target(lay, lay_files, "py", None)
+    checks.append(("src layout: new canary helper goes inside the package",
+                   target.relative_to(lay).as_posix() == "src/mypkg/hashing.py"))
 
     ok = True
     for label, passed in checks:
